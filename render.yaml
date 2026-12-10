@@ -14,3 +14,7 @@ services:
         sync: false
       - key: ZOTERO_GROUP_IDS
         sync: false
+      # Required on Render: without it the server refuses to start, because
+      # anyone with the address could read and change the library.
+      - key: MCP_AUTH_TOKEN
+        sync: false

@@ -1,0 +1,96 @@
+// Draws the view with made-up data, so its layout and colours can be checked
+// in a browser without Claude and without a Zotero account.
+//
+//   npm run build && npm run preview
+//
+// then open dist/preview/index.html. Add #dark to the address for the dark
+// theme. The page stands in for the host: it answers the view's tool calls
+// from the sample library below. Nothing is saved anywhere.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+const view = readFileSync(new URL("../dist/mcp-app.html", import.meta.url), "utf8");
+
+const collections = [
+  { key: "C1", name: "Thesis", parentCollection: null, numItems: 4, numCollections: 2 },
+  { key: "C2", name: "Chapter 2: Methods", parentCollection: "C1", numItems: 2, numCollections: 0 },
+  { key: "C3", name: "Chapter 10: Discussion", parentCollection: "C1", numItems: 1, numCollections: 0 },
+  { key: "C4", name: "Reading list", parentCollection: null, numItems: 3, numCollections: 0 },
+  { key: "C5", name: "A collection with quite a long name that has to wrap", parentCollection: null, numItems: 0, numCollections: 0 },
+  // Enough collections for the "find a collection" box to appear
+  ...Array.from({ length: 10 }, (_, i) => ({ key: `X${i}`, name: `Project ${i + 1}`, parentCollection: i > 4 ? "C4" : null, numItems: i * 3, numCollections: 0 })),
+];
+
+const item = (n: number, over: Record<string, unknown> = {}) => ({
+  key: `ITEM${String(n).padStart(4, "0")}`, version: n, itemType: "journalArticle",
+  title: `A made-up article about preview data, number ${n}`,
+  creators: ["Ada Example", "Ben Sample", "Cy Placeholder", "Di Invented"].slice(0, (n % 4) + 1),
+  year: String(2015 + (n % 10)), publicationTitle: "Journal of Imaginary Results",
+  abstractNote: "This abstract is invented. It is long enough to be cut short in the list, so that the way a long abstract is shortened can be seen, and to fill several lines when the item is opened in full.",
+  doi: `10.5555/preview.${n}`, url: `https://example.org/articles/${n}`,
+  tags: n % 2 ? ["methods", "to read"] : [], collections: ["C1"], numChildren: 2,
+  ...over,
+});
+const items = [
+  item(1), item(2, { itemType: "book", title: "An Invented Book", publicationTitle: "", doi: "", abstractNote: "" }),
+  item(3, { itemType: "thesis", title: "A sample thesis with a title long enough that it runs on to a second line in a narrow view", tags: ["a rather long tag name", "x"] }),
+  ...Array.from({ length: 22 }, (_, i) => item(i + 4)),
+];
+
+const HOST = `
+  const DATA = ${JSON.stringify({ collections, items })};
+  const frame = document.createElement("iframe");
+  frame.title = "Zotero Library";
+  frame.style.colorScheme = location.hash.includes("dark") ? "dark" : "light";
+  frame.srcdoc = ${JSON.stringify(view).replace(/<\/script/gi, "<\\/script")};
+  document.body.appendChild(frame);
+  const send = (message) => frame.contentWindow.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  const reply = (id, value) => send({ id, result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
+  const tools = {
+    zotero_list_libraries: () => ({ libraries: [{ type: "user", id: "1", label: "My Library" }, { type: "group", id: "2", label: "Example Research Group" }], defaultLibrary: "user" }),
+    zotero_list_collections: () => ({ collections: DATA.collections }),
+    zotero_search: (a) => {
+      const q = (a.query || "").toLowerCase();
+      const all = DATA.items.filter((i) => !q || i.title.toLowerCase().includes(q));
+      const scoped = a.collectionKey === "C5" ? [] : a.collectionKey ? all.slice(0, 4) : all;
+      const padded = a.collectionKey || q ? scoped.length : 312;
+      const start = a.start || 0;
+      return { items: scoped.slice(0, a.limit || 10), totalResults: padded, hasMore: start + 10 < padded };
+    },
+    zotero_get_item: (a) => ({
+      item: DATA.items.find((i) => i.key === a.itemKey) || DATA.items[0],
+      notes: [{ key: "N1", snippet: "A made-up note", text: "A made-up note.\\nIts second line shows that lines are kept.", tags: [] }],
+      attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [] }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [] }],
+    }),
+    zotero_add_tags: (a) => ({ ok: true, added: a.tags, allTags: ["methods", ...a.tags] }),
+    zotero_add_note: () => ({ ok: true, key: "N2" }),
+    zotero_create_item: (a) => ({ ok: true, key: "NEW00001", item: { ...DATA.items[0], key: "NEW00001", title: a.title } }),
+  };
+  window.addEventListener("message", (event) => {
+    const m = event.data;
+    if (event.source !== frame.contentWindow || !m || m.jsonrpc !== "2.0") return;
+    if (m.method === "ui/initialize") {
+      send({ id: m.id, result: { protocolVersion: m.params.protocolVersion, hostInfo: { name: "preview", version: "1.0.0" }, hostCapabilities: { serverTools: {}, openLinks: {} }, hostContext: {} } });
+    } else if (m.method === "ui/notifications/size-changed") {
+      if (m.params && m.params.height) frame.style.height = m.params.height + "px";
+    } else if (m.method === "tools/call") {
+      const tool = tools[m.params.name];
+      setTimeout(() => reply(m.id, tool ? tool(m.params.arguments || {}) : { error: "The preview has no such tool." }), 150);
+    } else if (m.method === "ui/open-link") {
+      send({ id: m.id, result: { isError: true } });
+    } else if (m.id !== undefined && m.method) {
+      send({ id: m.id, result: {} });
+    }
+  });
+`;
+
+const page = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Zotero Library preview</title>
+<style>
+  body { margin: 0; padding: 24px; background: #e9e6df; font: 13px system-ui, sans-serif; }
+  iframe { display: block; width: 100%; max-width: 760px; margin: 0 auto; border: 0; height: 600px; background: #fff; }
+</style></head>
+<body><script>${HOST.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+
+mkdirSync(new URL("../dist/preview/", import.meta.url), { recursive: true });
+writeFileSync(new URL("../dist/preview/index.html", import.meta.url), page);
+console.log("Preview written to dist/preview/index.html");

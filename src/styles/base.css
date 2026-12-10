@@ -1,0 +1,162 @@
+/*
+ * House style: the ReviewSeed family look.
+ * Colours are ReviewSeed's own theme tokens (its T.light and T.dark): warm
+ * off-white paper, near-black ink, one accent and a small set of muted hues.
+ * Type is Fraunces for titles, Inter for text and JetBrains Mono for labels
+ * and code. Corners are nearly square and nothing casts a shadow.
+ *
+ * Every text colour meets WCAG AA contrast (4.5:1) against the background it
+ * sits on, with ReviewSeed's values unchanged; test/contrast.test.ts checks
+ * that, so a value altered later is caught.
+ */
+
+/* Fonts are bundled so the view works inside a sandboxed frame with no network */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../fonts/Inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Fraunces";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("../fonts/Fraunces-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+  src: url("../fonts/JetBrainsMono-ascii.woff2") format("woff2");
+  unicode-range: U+0020-007E;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+/*
+ * THIS APP'S OWN COLOUR. Everything else in this file is the family style and
+ * is the same in every app; an app sets only these values, in light and dark.
+ * This app uses a dark red.
+ */
+:root {
+  --app-accent: #8b1a1a;
+  --app-accent-soft: #f8e9e6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --app-accent: #e8958c;
+    --app-accent-soft: #321a18;
+  }
+}
+
+:root {
+  /* Paper and surfaces */
+  --oa-bg: #f8f6f1;
+  --oa-surface: #ffffff;
+  --oa-bg-secondary: #f0ece2;
+  --oa-bg-muted: #f0ece2;
+  --oa-bg-emphasis: #e4dfd4;
+
+  /* Ink */
+  --oa-text: #14110d;
+  --oa-text-strong: #4a4640;
+  --oa-text-secondary: #6f6a65;
+  --oa-text-muted: #6f6a65;
+
+  /* Lines */
+  --oa-border-subtle: #e4dfd4;
+  --oa-border: #e4dfd4;
+  --oa-border-strong: #c9c3b4;
+
+  /* One accent: the app's own */
+  --oa-accent: var(--app-accent);
+  --oa-accent-on: #ffffff;
+  --oa-accent-soft: var(--app-accent-soft);
+  --oa-link: var(--app-accent);
+  --oa-title: #14110d;
+
+  /* Status, from the family's muted hues */
+  --oa-info-fg: var(--app-accent); --oa-info-bg: var(--app-accent-soft); --oa-info-border: var(--app-accent-soft);
+  --oa-success-fg: #3a5e2e; --oa-success-bg: #e8f0e3; --oa-success-border: #e8f0e3;
+  --oa-warning-fg: #8a5220; --oa-warning-bg: #f5ead9; --oa-warning-border: #f5ead9;
+  --oa-danger-fg: #a03030; --oa-danger-bg: #fbe9e6; --oa-danger-border: #fbe9e6;
+
+  /* Chips: keyword green, and a second in brown */
+  --oa-chip-fg: #3a5e2e;
+  --oa-chip-bg: #e8f0e3;
+  --oa-chip2-fg: #8a5220;
+  --oa-chip2-bg: #f5ead9;
+
+  /* The dark box a query sits in */
+  --oa-query-bg: #14110d;
+  --oa-query-fg: #f3efe6;
+
+  --oa-radius-xs: 2px;
+  --oa-radius-sm: 3px;
+  --oa-radius: 4px;
+  --oa-radius-lg: 4px;
+  --oa-shadow: none;
+  --oa-shadow-hover: none;
+
+  --oa-font: "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --oa-font-serif: "Fraunces", "Times New Roman", Georgia, serif;
+  --oa-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --oa-bg: #17150f;
+    --oa-surface: #1f1c15;
+    --oa-bg-secondary: #26231b;
+    --oa-bg-muted: #26231b;
+    --oa-bg-emphasis: #2e2a20;
+    --oa-text: #f3efe6;
+    --oa-text-strong: #b7b1a1;
+    --oa-text-secondary: #928b80;
+    --oa-text-muted: #928b80;
+    --oa-border-subtle: #2e2a20;
+    --oa-border: #2e2a20;
+    --oa-border-strong: #443f31;
+    --oa-accent-on: #17150f;
+    --oa-title: #f3efe6;
+    --oa-success-fg: #b6d19a; --oa-success-bg: #1f2419; --oa-success-border: #1f2419;
+    --oa-warning-fg: #dfa96b; --oa-warning-bg: #2a2013; --oa-warning-border: #2a2013;
+    --oa-danger-fg: #e07d68; --oa-danger-bg: #2e1e18; --oa-danger-border: #2e1e18;
+    --oa-chip-fg: #b6d19a; --oa-chip-bg: #1f2419;
+    --oa-chip2-fg: #dfa96b; --oa-chip2-bg: #2a2013;
+    --oa-query-bg: #0d0b07;
+    --oa-query-fg: #f3efe6;
+  }
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  font-family: var(--oa-font);
+  font-size: 0.875rem;
+  line-height: 1.5rem;
+  color: var(--oa-text);
+  background: var(--oa-bg);
+  padding: 16px;
+}
+
+a { color: var(--oa-link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code { font-family: var(--oa-font-mono); font-size: 0.8125rem; }
+
+:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--oa-bg), 0 0 0 4px var(--oa-accent);
+  border-radius: var(--oa-radius-xs);
+}

@@ -1,7 +1,8 @@
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
+import { accessSettings, isAllowed, presentedToken } from "./auth.js";
 import {
   createServer,
   listCollections,
@@ -9,13 +10,14 @@ import {
   getItem,
   getFullText,
   listConfiguredLibraries,
+  listLibraries,
   type LibraryInput,
 } from "./server.js";
 
 function setCors(res: Response): void {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization");
 }
 
 function libParam(req: Request): LibraryInput | undefined {
@@ -26,7 +28,26 @@ function libParam(req: Request): LibraryInput | undefined {
 
 async function startStreamableHTTPServer(): Promise<void> {
   const port = parseInt(process.env.PORT ?? "3001", 10);
-  const app  = createMcpExpressApp({ host: "0.0.0.0" });
+  const access = accessSettings(process.env);
+  if (access.problem) throw new Error(access.problem);
+  const app  = createMcpExpressApp({ host: access.host });
+
+  // Everything that reads or changes the library needs the secret, when one is set
+  const requireSecret = (req: Request, res: Response, next: NextFunction): void => {
+    if (req.method === "OPTIONS" || isAllowed(access.token, presentedToken(req.headers.authorization, req.query.key))) {
+      next();
+      return;
+    }
+    setCors(res);
+    res.status(401).json({ error: "This server needs its secret: send it as 'Authorization: Bearer <secret>' or '?key=<secret>'." });
+  };
+  app.use("/api", requireSecret);
+  app.use("/mcp", requireSecret);
+
+  // Says only that the server is running; safe to leave open
+  app.get("/health", (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
 
   app.options("/api/*path", (_req: Request, res: Response) => {
     setCors(res);
@@ -34,9 +55,9 @@ async function startStreamableHTTPServer(): Promise<void> {
   });
 
   // ── Read-only REST proxy for UI/artifacts ─────────────────────────────────────
-  app.get("/api/libraries", (_req: Request, res: Response) => {
+  app.get("/api/libraries", async (_req: Request, res: Response) => {
     setCors(res);
-    res.json({ libraries: listConfiguredLibraries() });
+    res.json({ libraries: await listLibraries() });
   });
 
   app.get("/api/collections", async (req: Request, res: Response) => {
@@ -119,8 +140,11 @@ async function startStreamableHTTPServer(): Promise<void> {
     }
   });
 
-  const httpServer = app.listen(port, () => {
+  const httpServer = app.listen(port, access.host, () => {
     console.log(`Zotero MCP App listening on http://localhost:${port}/mcp`);
+    console.log(access.token
+      ? "Access: every request must carry the secret in MCP_AUTH_TOKEN."
+      : "Access: this computer only. Set MCP_AUTH_TOKEN to allow other computers.");
     const libs = listConfiguredLibraries();
     if (!libs.length) {
       console.warn("WARNING: no libraries configured. Set ZOTERO_USER_ID and/or ZOTERO_GROUP_IDS.");

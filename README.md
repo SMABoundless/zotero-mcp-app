@@ -17,8 +17,18 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_add_tags` — tag an existing item
 - `zotero_get_template` — get the blank schema for an item type
 
-**UI**
-- `zotero_open` — opens a React UI with collection tree, search, item detail, add-item form
+**View**
+- `zotero_open` — opens a view inside the chat with the collection tree, search, item detail and an add-item form
+
+The view:
+
+- Collections are a tree whose branches open and close; with more than a dozen, a box finds one by name.
+- The list shows ten items a page, and searches the collection chosen or the whole library.
+- An item opens in full: abstract, DOI and link, tags, notes and attachments, with buttons to copy the DOI and the item key.
+- Tags (several at once, separated by commas) and notes can be added from the item; new items from the form.
+- It follows the house style shared with the author's other MCP apps, with a dark red accent, in light and dark. Every text colour meets WCAG AA contrast; a test checks it.
+
+This is an unofficial app. It is not made or endorsed by Zotero.
 
 Supports personal libraries and multiple group libraries. Switch between them from a dropdown in the UI, or via the `library` argument on any tool call (`"user"` or a group ID string).
 
@@ -47,6 +57,7 @@ ZOTERO_API_KEY=P9aB…
 ZOTERO_USER_ID=1234567
 ZOTERO_GROUP_IDS=9876543,5555555     # optional
 ZOTERO_DEFAULT_LIBRARY=user          # or a group ID
+MCP_AUTH_TOKEN=                      # optional; see "Who can reach the server"
 ```
 
 ### 3. Install + run
@@ -63,12 +74,23 @@ The server logs which libraries it can see on startup.
 
 ### 4. Connect it to Claude
 
-- **claude.ai / Claude Desktop with remote MCP:** point at `http://localhost:3001/mcp` (or your deployed URL).
-- **stdio MCP clients (Claude Code, etc.):** launch with `node dist/main.js --stdio` and pass your env vars.
+- **Claude Desktop and other stdio clients (Claude Code, etc.):** launch with `node dist/main.js --stdio` and pass your env vars, for example with `node --env-file=.env dist/main.js --stdio`.
+- **Over HTTP:** point the client at `http://localhost:3001/mcp`, or your deployed address.
+
+## Who can reach the server
+
+The server can read and change your library, so over HTTP it is closed by default.
+
+| `MCP_AUTH_TOKEN` | Who can connect |
+|---|---|
+| not set | This computer only (`127.0.0.1`) |
+| set (16 characters or more) | Any computer, but every request to `/mcp` and `/api` must carry the secret, as `Authorization: Bearer <secret>` or `?key=<secret>` |
+
+`/health` answers without the secret and says only that the server is running. The stdio mode used by Claude Desktop is not affected.
 
 ## Deploy to Render
 
-`render.yaml` is included. Push to a Git repo, create a new Web Service from the repo, and set the three `ZOTERO_*` secrets in the Render dashboard.
+`render.yaml` is included. Push to a Git repo, create a new Web Service from the repo, and set the `ZOTERO_*` values and `MCP_AUTH_TOKEN` in the Render dashboard. On Render the server refuses to start without `MCP_AUTH_TOKEN`. Never put these values in `render.yaml` or commit `.env`.
 
 ## Usage patterns
 
@@ -92,16 +114,36 @@ The server logs which libraries it can see on startup.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
 - Attachments are excluded from search results by default; pass `includeAttachments: true` (via the tool) or `itemType: "attachment"` if you need them.
 
+- Group libraries are listed by their names, looked up from Zotero when the server first needs them.
+- A failed tool call is marked as an error, so the model does not mistake it for a result.
+
+## Checking your work
+
+```bash
+npm test                          # 23 tests; none of them contacts Zotero
+npm run build && npm run preview  # writes dist/preview/index.html
+```
+
+The preview page shows the view with a made-up library, so layout and colours can be checked in a browser without Claude or a Zotero account. Add `#dark` to its address for the dark theme. Nothing is saved.
+
+The app uses version 1 of the MCP SDK and of the MCP Apps kit. Version 2 of the kit needs version 2 of the SDK and zod 4, so `package.json` holds both at version 1 until the app is moved across.
+
 ## Layout
 
 ```
 zotero-mcp-app/
-├── server.ts          # Zotero API client + MCP tool definitions
-├── main.ts            # Express bootstrap (HTTP + stdio)
-├── mcp-app.html       # UI entry (bundled by Vite)
-├── src/mcp-app.tsx    # React UI
-├── vite.config.ts
-├── tsconfig.*.json
+├── server.ts            # Zotero API client + MCP tool definitions
+├── main.ts              # HTTP and stdio start-up
+├── auth.ts              # who may reach the HTTP server
+├── mcp-app.html         # view entry (bundled by Vite into one file)
+├── src/mcp-app.tsx      # the view (React)
+├── src/lib.ts           # the view's pure helpers
+├── src/copy.ts          # copying to the clipboard inside a sandboxed frame
+├── src/styles/base.css  # the house style's tokens; this app's accent is set at the top
+├── src/styles/app.css   # this app's layout and components
+├── src/fonts/           # Inter, Fraunces and JetBrains Mono, with their licences
+├── scripts/preview.ts   # the preview page
+├── test/                # contrast, helpers, server and access tests
 ├── render.yaml
 └── .env.example
 ```

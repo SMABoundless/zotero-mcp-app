@@ -1,33 +1,23 @@
-// Zotero Library — MCP App UI
-// Browse collections, search items, view item details, and quick-add items.
-// All API traffic routes through the MCP server (never the browser directly).
+// Zotero Library: the view shown inside the chat.
+// Browse collections, search items, read an item, and add items, tags and notes.
+// Everything goes through the MCP server's tools; the view never calls Zotero itself.
 
 import { App } from "@modelcontextprotocol/ext-apps";
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { copyText } from "./copy";
+import {
+  ancestorKeys, bareDoi, buildTree, collectionPath, creatorsLine, filterCollections, isWebUrl, noteToHtml, parseCreators, parseTags,
+  rangeText, trimUrl, typeLabel, type Collection, type CollectionNode,
+} from "./lib";
+import "./styles/base.css";
+import "./styles/app.css";
 
-// ── MCP instance ───────────────────────────────────────────────────────────────
-const mcpApp = new App({ name: "Zotero Library", version: "1.0.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.1.0" });
+// Ten to a page keeps the view a comfortable height inside a chat
+const PAGE_SIZE = 10;
 
-// ── Palette ────────────────────────────────────────────────────────────────────
-const NU_PURPLE = "#CC2936"; // primary  (Zotero red)
-const NU_DARK   = "#8a1a24"; // primary-dark
-const NU_LIGHT  = "#fdeceb"; // primary-tint
-const NU_MID    = "#e89098"; // primary-mid
-const GREEN     = "#D97706"; // accent   (amber)
-const GREEN_BG  = "#fef3c7"; // accent-bg
-const BG_PAGE   = "#faf7f2"; // page bg  (cream)
-const PAGE_SIZE = 25;
-
-// ── Types ──────────────────────────────────────────────────────────────────────
-interface Collection {
-  key: string;
-  name: string;
-  parentCollection: string | null;
-  numItems: number;
-  numCollections: number;
-}
-
+// ── Types ────────────────────────────────────────────────────────────────────
 interface SimpleItem {
   key: string;
   version: number;
@@ -59,676 +49,690 @@ interface SearchResult {
 
 interface ItemDetail {
   item: SimpleItem;
-  notes: Array<{ key: string; snippet: string; tags: string[] }>;
+  notes: Array<{ key: string; snippet: string; text?: string; tags: string[] }>;
   attachments: Array<{ key: string; title: string; url: string; tags: string[] }>;
-  raw: Record<string, unknown>;
 }
 
-// ── MCP helper ────────────────────────────────────────────────────────────────
+const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+// ── Talking to the server ────────────────────────────────────────────────────
+// Tool calls wait for the connection, so none is sent before the host is ready.
+let connected: Promise<unknown> | null = null;
+const connect = (): Promise<unknown> => (connected ??= mcpApp.connect());
+
 async function callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
+  await connect();
   const result = await mcpApp.callServerTool({ name, arguments: args });
-  const text   = result.content?.find((c: { type: string }) => c.type === "text") as { text: string } | undefined;
-  if (!text) throw new Error(`No text content in ${name} response`);
-  const parsed = JSON.parse(text.text);
+  const block = result.content?.find((c: { type: string }) => c.type === "text") as { text: string } | undefined;
+  if (!block) throw new Error("The server returned nothing to show.");
+  let parsed: { error?: string } & Record<string, unknown>;
+  try {
+    parsed = JSON.parse(block.text);
+  } catch {
+    throw new Error(block.text.slice(0, 300));
+  }
   if (parsed.error) throw new Error(parsed.error);
   return parsed as T;
 }
 
-// ── Collection tree utilities ──────────────────────────────────────────────────
-interface CollectionNode extends Collection { children: CollectionNode[]; }
-
-function buildTree(cols: Collection[]): CollectionNode[] {
-  const byKey: Record<string, CollectionNode> = {};
-  for (const c of cols) byKey[c.key] = { ...c, children: [] };
-  const roots: CollectionNode[] = [];
-  for (const c of cols) {
-    const node = byKey[c.key];
-    if (c.parentCollection && byKey[c.parentCollection]) {
-      byKey[c.parentCollection].children.push(node);
-    } else {
-      roots.push(node);
-    }
-  }
-  const sortRec = (nodes: CollectionNode[]) => {
-    nodes.sort((a, b) => a.name.localeCompare(b.name));
-    nodes.forEach(n => sortRec(n.children));
+// ── Small pieces ─────────────────────────────────────────────────────────────
+function CopyButton({ text, label }: { text: string; label?: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const copy = async () => {
+    setState((await copyText(text)) ? "copied" : "failed");
+    setTimeout(() => setState("idle"), 2000);
   };
-  sortRec(roots);
-  return roots;
+  return (
+    <button type="button" className={`copy-button copy-${state}`} onClick={copy} aria-live="polite">
+      {state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : label ? `Copy ${label}` : "Copy"}
+    </button>
+  );
 }
 
-// ── Collection tree component ──────────────────────────────────────────────────
-function CollectionTree({ nodes, selected, onSelect, depth = 0 }: {
+function Tags({ tags }: { tags: string[] }) {
+  if (tags.length === 0) return null;
+  return (
+    <div className="tags">
+      {tags.map((t) => <span key={t} className="tag">{t}</span>)}
+    </div>
+  );
+}
+
+function Field({ label, hint, children }: { label: string; hint?: string; children: (id: string) => ReactNode }) {
+  const id = useId();
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      {children(id)}
+      {hint && <span className="hint">{hint}</span>}
+    </div>
+  );
+}
+
+// ── Collections ──────────────────────────────────────────────────────────────
+// Branches start shut, so a large library is a short list; the branch holding
+// the chosen collection is opened.
+function CollectionTree({ nodes, selected, open, onToggle, onSelect, depth = 0 }: {
   nodes: CollectionNode[];
   selected: string | null;
+  open: Set<string>;
+  onToggle: (key: string) => void;
   onSelect: (key: string | null) => void;
   depth?: number;
 }) {
   return (
-    <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
-      {nodes.map(n => (
-        <li key={n.key}>
-          <button
-            onClick={() => onSelect(selected === n.key ? null : n.key)}
-            style={{
-              display: "block", width: "100%", textAlign: "left",
-              padding: `4px 8px 4px ${8 + depth * 14}px`,
-              background: selected === n.key ? NU_PURPLE : "transparent",
-              color: selected === n.key ? "#fff" : "#1a1a2e",
-              border: "none", cursor: "pointer", fontSize: 13,
-              borderRadius: 4, lineHeight: 1.4,
-            }}
-            aria-pressed={selected === n.key}
-          >
-            📁 {n.name} <span style={{ opacity: 0.6, fontSize: 11 }}>({n.numItems})</span>
-          </button>
-          {n.children.length > 0 && (
-            <CollectionTree nodes={n.children} selected={selected} onSelect={onSelect} depth={depth + 1} />
-          )}
-        </li>
-      ))}
+    <ul className={depth === 0 ? "tree" : undefined}>
+      {nodes.map((n) => {
+        const isOpen = open.has(n.key);
+        return (
+          <li key={n.key}>
+            <div className="tree-row" style={{ paddingLeft: depth * 14 }}>
+              {n.children.length > 0 ? (
+                <button type="button" className="tree-toggle" aria-expanded={isOpen}
+                  aria-label={`${isOpen ? "Close" : "Open"} ${n.name}`} onClick={() => onToggle(n.key)}>
+                  <span className={`chevron${isOpen ? " is-open" : ""}`} aria-hidden="true" />
+                </button>
+              ) : <span className="tree-toggle" aria-hidden="true" />}
+              <button
+                type="button"
+                className={`tree-item${selected === n.key ? " is-current" : ""}`}
+                aria-current={selected === n.key ? "true" : undefined}
+                onClick={() => onSelect(n.key)}
+              >
+                <span className="tree-name">{n.name}</span>
+                <span className="tree-count" aria-label={`${n.numItems} items`}>{n.numItems.toLocaleString("en-US")}</span>
+              </button>
+            </div>
+            {isOpen && n.children.length > 0 && (
+              <CollectionTree nodes={n.children} selected={selected} open={open} onToggle={onToggle} onSelect={onSelect} depth={depth + 1} />
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }
 
-// ── Item card ──────────────────────────────────────────────────────────────────
+// ── One item in the list ─────────────────────────────────────────────────────
 function ItemCard({ item, onOpen }: { item: SimpleItem; onOpen: () => void }) {
-  const icon = itemIcon(item.itemType);
+  const meta = [creatorsLine(item.creators), item.year, item.publicationTitle].filter(Boolean).join(" · ");
   return (
-    <div
-      onClick={onOpen}
-      role="button" tabIndex={0}
-      onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }}
-      style={{
-        border: `1.5px solid ${NU_LIGHT}`, borderRadius: 8,
-        padding: "10px 14px", marginBottom: 8, cursor: "pointer", background: "#fff",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-        <span aria-hidden="true" style={{ fontSize: 18, lineHeight: "20px" }}>{icon}</span>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontWeight: 700, fontSize: 14, color: "#1a1a2e", marginBottom: 2, lineHeight: 1.4 }}>
-            {item.title}
-          </div>
-          <div style={{ fontSize: 12, color: "#555", marginBottom: 4 }}>
-            {item.creators.slice(0, 3).join(", ")}{item.creators.length > 3 ? " et al." : ""}
-            {item.year ? ` · ${item.year}` : ""}
-            {item.publicationTitle ? ` · ${item.publicationTitle}` : ""}
-          </div>
-          {item.abstractNote && (
-            <div style={{ fontSize: 12, color: "#444", marginBottom: 4, lineHeight: 1.5 }}>
-              {item.abstractNote.slice(0, 220)}{item.abstractNote.length > 220 ? "…" : ""}
-            </div>
-          )}
-          {item.tags.length > 0 && (
-            <div>{item.tags.map(t => (
-              <span key={t} style={{
-                display: "inline-block", margin: "2px 3px 0 0",
-                padding: "1px 7px", background: GREEN_BG, color: GREEN,
-                fontSize: 11, borderRadius: 10,
-              }}>#{t}</span>
-            ))}</div>
-          )}
-        </div>
-      </div>
-    </div>
+    <li className="card item-card">
+      <div className="type-label">{typeLabel(item.itemType)}</div>
+      <button type="button" className="item-title" onClick={onOpen}>{item.title}</button>
+      {meta && <div className="meta">{meta}</div>}
+      {item.abstractNote && (
+        <p className="abstract is-clamped">{item.abstractNote.slice(0, 400)}</p>
+      )}
+      <Tags tags={item.tags} />
+    </li>
   );
 }
 
-function itemIcon(type: string): string {
-  const map: Record<string, string> = {
-    journalArticle: "📄", book: "📚", bookSection: "📖", thesis: "🎓",
-    report: "📊", webpage: "🌐", note: "📝", attachment: "📎",
-    conferencePaper: "🎤", preprint: "📝", magazineArticle: "📰",
-    newspaperArticle: "📰", podcast: "🎙️", videoRecording: "🎬",
-  };
-  return map[type] ?? "📄";
-}
-
-// ── Item detail panel ──────────────────────────────────────────────────────────
-function ItemDetailView({ detail, onClose, onTagsUpdated, onNoteAdded }: {
+// ── One item in full ─────────────────────────────────────────────────────────
+function ItemDetailView({ detail, library, onBack, onTagsUpdated, onNoteAdded }: {
   detail: ItemDetail;
-  onClose: () => void;
+  library: string;
+  onBack: () => void;
   onTagsUpdated: (tags: string[]) => void;
-  onNoteAdded: () => void;
+  onNoteAdded: () => Promise<void>;
 }) {
-  const [newTag,  setNewTag]  = useState("");
+  const [newTag, setNewTag] = useState("");
   const [tagBusy, setTagBusy] = useState(false);
-  const [note,    setNote]    = useState("");
+  const [note, setNote] = useState("");
   const [noteBusy, setNoteBusy] = useState(false);
-  const [msg,     setMsg]     = useState("");
+  const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const it = detail.item;
+  const doi = bareDoi(it.doi);
 
-  const addTag = async () => {
-    const tag = newTag.trim();
-    if (!tag) return;
-    setTagBusy(true); setMsg("");
+  const addTag = async (event: FormEvent) => {
+    event.preventDefault();
+    const tags = parseTags(newTag);
+    if (tags.length === 0) return;
+    setTagBusy(true);
+    setStatus(null);
     try {
-      const r = await callTool<{ allTags: string[] }>("zotero_add_tags", {
-        itemKey: detail.item.key,
-        tags:    [tag],
-      });
+      const r = await callTool<{ added: string[]; allTags: string[] }>("zotero_add_tags", { itemKey: it.key, tags, library });
       onTagsUpdated(r.allTags);
       setNewTag("");
-      setMsg("Tag added.");
+      setStatus({ ok: true, text: r.added.length > 0 ? `Added: ${r.added.join(", ")}` : "The item already has that tag." });
     } catch (e) {
-      setMsg(`Error: ${e instanceof Error ? e.message : String(e)}`);
+      setStatus({ ok: false, text: `The tag was not added. ${message(e)}` });
     }
     setTagBusy(false);
   };
 
-  const addNote = async () => {
-    if (!note.trim()) return;
-    setNoteBusy(true); setMsg("");
+  const addNote = async (event: FormEvent) => {
+    event.preventDefault();
+    const html = noteToHtml(note);
+    if (!html) return;
+    setNoteBusy(true);
+    setStatus(null);
     try {
-      await callTool("zotero_add_note", {
-        parentItemKey: detail.item.key,
-        note:          `<p>${note.replace(/</g, "&lt;").replace(/\n/g, "</p><p>")}</p>`,
-      });
+      await callTool("zotero_add_note", { parentItemKey: it.key, note: html, library });
       setNote("");
-      setMsg("Note added.");
-      onNoteAdded();
+      setStatus({ ok: true, text: "Note added." });
+      await onNoteAdded();
     } catch (e) {
-      setMsg(`Error: ${e instanceof Error ? e.message : String(e)}`);
+      setStatus({ ok: false, text: `The note was not added. ${message(e)}` });
     }
     setNoteBusy(false);
   };
 
-  const it = detail.item;
-
   return (
-    <div style={{ background: "#fff", border: `1.5px solid ${NU_MID}`, borderRadius: 10, padding: 18 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 10 }}>
-        <div style={{ flex: 1 }}>
-          <div style={{ fontSize: 11, color: NU_PURPLE, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.5 }}>
-            {it.itemType}
-          </div>
-          <h3 style={{ margin: "2px 0 6px", fontSize: 17, color: "#1a1a2e" }}>{it.title}</h3>
-          <div style={{ fontSize: 12, color: "#555" }}>
-            {it.creators.join(", ")}{it.year ? ` · ${it.year}` : ""}
-            {it.publicationTitle ? ` · ${it.publicationTitle}` : ""}
-          </div>
+    <article>
+      <button type="button" className="button is-plain back" onClick={onBack}>← Back to the list</button>
+      <div className="card">
+        <div className="type-label">{typeLabel(it.itemType)}</div>
+        <h2 className="detail-title">{it.title}</h2>
+        <div className="meta">
+          {[it.creators.join(", "), it.year, it.publicationTitle].filter(Boolean).join(" · ")}
         </div>
-        <button onClick={onClose} aria-label="Close"
-          style={{ background: "transparent", border: "none", fontSize: 22, cursor: "pointer", color: "#666" }}>×</button>
-      </div>
 
-      {it.abstractNote && (
-        <div style={{ marginTop: 10 }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: "#555", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
-            Abstract
-          </div>
-          <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: "#333" }}>{it.abstractNote}</p>
-        </div>
-      )}
+        <dl className="facts">
+          {doi && (
+            <>
+              <dt>DOI</dt>
+              <dd><a href={`https://doi.org/${doi}`}>{doi}</a> <CopyButton text={doi} /></dd>
+            </>
+          )}
+          {it.url && (
+            <>
+              <dt>Link</dt>
+              <dd>{isWebUrl(it.url) ? <a href={it.url}>{trimUrl(it.url)}</a> : it.url}</dd>
+            </>
+          )}
+          <dt>Item key</dt>
+          <dd><code>{it.key}</code> <CopyButton text={it.key} /></dd>
+        </dl>
 
-      <div style={{ display: "flex", gap: 16, marginTop: 12, flexWrap: "wrap", fontSize: 12, color: "#555" }}>
-        {it.doi && <span>DOI: <a href={`https://doi.org/${it.doi}`} target="_blank" rel="noreferrer" style={{ color: NU_PURPLE }}>{it.doi}</a></span>}
-        {it.url && <span>URL: <a href={it.url} target="_blank" rel="noreferrer" style={{ color: NU_PURPLE }}>{trimUrl(it.url)}</a></span>}
-        <span>Key: <code>{it.key}</code></span>
-      </div>
+        {it.abstractNote && (
+          <section className="detail-section">
+            <h3 className="section-label">Abstract</h3>
+            <p className="detail-text">{it.abstractNote}</p>
+          </section>
+        )}
 
-      {/* Tags */}
-      <div style={{ marginTop: 14 }}>
-        <div style={{ fontSize: 11, fontWeight: 700, color: "#555", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
-          Tags
-        </div>
-        <div style={{ marginBottom: 6 }}>
-          {it.tags.length === 0 && <span style={{ fontSize: 12, color: "#888" }}>No tags yet.</span>}
-          {it.tags.map(t => (
-            <span key={t} style={{
-              display: "inline-block", margin: "2px 4px 2px 0",
-              padding: "2px 8px", background: GREEN_BG, color: GREEN,
-              fontSize: 12, borderRadius: 10,
-            }}>#{t}</span>
-          ))}
-        </div>
-        <div style={{ display: "flex", gap: 6 }}>
-          <input
-            value={newTag} onChange={e => setNewTag(e.target.value)}
-            onKeyDown={e => e.key === "Enter" && addTag()}
-            placeholder="Add tag…"
-            style={{ flex: 1, padding: "5px 10px", borderRadius: 6, border: `1.5px solid ${NU_MID}`, fontSize: 13 }} />
-          <button onClick={addTag} disabled={tagBusy || !newTag.trim()}
-            style={smallBtn(tagBusy || !newTag.trim())}>
-            {tagBusy ? "…" : "Add"}
-          </button>
-        </div>
-      </div>
+        <section className="detail-section">
+          <h3 className="section-label">Tags</h3>
+          {it.tags.length === 0 ? <p className="meta">No tags yet.</p> : <Tags tags={it.tags} />}
+          <form className="inline-form" onSubmit={addTag} style={{ marginTop: 8 }}>
+            <label className="visually-hidden" htmlFor="new-tag">Add tags, separated by commas</label>
+            <input id="new-tag" className="input" value={newTag} onChange={(e) => setNewTag(e.target.value)}
+              placeholder="Add tags, separated by commas" autoComplete="off" />
+            <button type="submit" className="button" disabled={tagBusy || !newTag.trim()}>
+              {tagBusy ? "Adding…" : "Add"}
+            </button>
+          </form>
+        </section>
 
-      {/* Notes */}
-      <div style={{ marginTop: 14 }}>
-        <div style={{ fontSize: 11, fontWeight: 700, color: "#555", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
-          Notes ({detail.notes.length})
-        </div>
-        {detail.notes.map(n => (
-          <div key={n.key} style={{ padding: "6px 10px", background: "#faf8ff", borderRadius: 6, marginBottom: 4, fontSize: 12, color: "#333" }}>
-            {n.snippet}
-          </div>
-        ))}
-        <textarea
-          value={note} onChange={e => setNote(e.target.value)}
-          placeholder="Add a note…"
-          rows={3}
-          style={{ width: "100%", padding: "6px 10px", borderRadius: 6, border: `1.5px solid ${NU_MID}`, fontSize: 13, resize: "vertical", boxSizing: "border-box", marginTop: 4 }} />
-        <button onClick={addNote} disabled={noteBusy || !note.trim()}
-          style={{ marginTop: 6, ...smallBtn(noteBusy || !note.trim()) }}>
-          {noteBusy ? "Saving…" : "Add note"}
-        </button>
-      </div>
-
-      {/* Attachments */}
-      {detail.attachments.length > 0 && (
-        <div style={{ marginTop: 14 }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: "#555", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 4 }}>
-            Attachments ({detail.attachments.length})
-          </div>
-          {detail.attachments.map(a => (
-            <div key={a.key} style={{ fontSize: 12, padding: "4px 0" }}>
-              📎 {a.title} {a.url && <a href={a.url} target="_blank" rel="noreferrer" style={{ color: NU_PURPLE }}>open</a>}
+        <section className="detail-section">
+          <h3 className="section-label">Notes ({detail.notes.length})</h3>
+          {detail.notes.map((n) => <div key={n.key} className="note">{n.text || n.snippet}</div>)}
+          <form onSubmit={addNote}>
+            <label className="visually-hidden" htmlFor="new-note">Add a note</label>
+            <textarea id="new-note" className="input" value={note} onChange={(e) => setNote(e.target.value)}
+              placeholder="Add a note" rows={3} />
+            <div className="button-row">
+              <button type="submit" className="button" disabled={noteBusy || !note.trim()}>
+                {noteBusy ? "Saving…" : "Add note"}
+              </button>
             </div>
-          ))}
-        </div>
-      )}
+          </form>
+        </section>
 
-      {msg && <div style={{ marginTop: 10, fontSize: 12, color: msg.startsWith("Error") ? "#8b0000" : GREEN }}>{msg}</div>}
-    </div>
+        {detail.attachments.length > 0 && (
+          <section className="detail-section">
+            <h3 className="section-label">Attachments ({detail.attachments.length})</h3>
+            <ul className="plain-list">
+              {detail.attachments.map((a) => (
+                <li key={a.key}>
+                  {a.url && isWebUrl(a.url) ? <a href={a.url}>{a.title}</a> : a.title}{" "}
+                  <span className="meta">key <code>{a.key}</code></span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {status && <div className={status.ok ? "success" : "error"} role={status.ok ? "status" : "alert"}>{status.text}</div>}
+      </div>
+    </article>
   );
 }
 
-function trimUrl(u: string): string {
-  try { const x = new URL(u); return x.hostname + x.pathname.slice(0, 30); } catch { return u.slice(0, 40); }
-}
-
-function smallBtn(disabled: boolean) {
-  return {
-    padding: "5px 14px", background: disabled ? "#ccc" : NU_PURPLE,
-    color: "#fff", border: "none", borderRadius: 6,
-    cursor: disabled ? "not-allowed" : "pointer", fontSize: 13, fontWeight: 600,
-  } as const;
-}
-
-// ── Add-item form ──────────────────────────────────────────────────────────────
+// ── Adding an item ───────────────────────────────────────────────────────────
 const ITEM_TYPES = [
-  "journalArticle", "book", "bookSection", "webpage",
-  "thesis", "report", "conferencePaper", "preprint",
-  "magazineArticle", "newspaperArticle", "blogPost",
+  "journalArticle", "book", "bookSection", "conferencePaper", "preprint", "thesis", "report",
+  "webpage", "blogPost", "magazineArticle", "newspaperArticle",
 ];
 
-function AddItemForm({ defaultCollectionKey, onCreated, onCancel }: {
-  defaultCollectionKey: string | null;
+function AddItemForm({ collectionKey, collectionName, library, onCreated, onCancel }: {
+  collectionKey: string | null;
+  collectionName: string;
+  library: string;
   onCreated: (item: SimpleItem) => void;
   onCancel: () => void;
 }) {
-  const [itemType,         setItemType]         = useState("journalArticle");
-  const [title,            setTitle]            = useState("");
-  const [authorsText,      setAuthorsText]      = useState("");
-  const [date,             setDate]             = useState("");
-  const [publicationTitle, setPublicationTitle] = useState("");
-  const [doi,              setDoi]              = useState("");
-  const [url,              setUrl]              = useState("");
-  const [abstractNote,     setAbstractNote]     = useState("");
-  const [tagsText,         setTagsText]         = useState("");
-  const [busy,             setBusy]             = useState(false);
-  const [err,              setErr]              = useState("");
+  const [itemType, setItemType] = useState("journalArticle");
+  const [title, setTitle] = useState("");
+  const [authors, setAuthors] = useState("");
+  const [date, setDate] = useState("");
+  const [publication, setPublication] = useState("");
+  const [doi, setDoi] = useState("");
+  const [url, setUrl] = useState("");
+  const [abstractNote, setAbstractNote] = useState("");
+  const [tags, setTags] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  const submit = async () => {
-    if (!title.trim()) { setErr("Title is required."); return; }
-    setBusy(true); setErr("");
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!title.trim()) {
+      setError("Enter a title.");
+      return;
+    }
+    setBusy(true);
+    setError("");
     try {
-      const creators = authorsText.split(/[\n;]/).map(s => s.trim()).filter(Boolean).map(line => {
-        // "Last, First" or "First Last"
-        if (line.includes(",")) {
-          const [last, first] = line.split(",", 2).map(s => s.trim());
-          return { creatorType: "author", firstName: first, lastName: last };
-        }
-        const parts = line.split(/\s+/);
-        if (parts.length === 1) return { creatorType: "author", name: line };
-        const last  = parts.pop()!;
-        const first = parts.join(" ");
-        return { creatorType: "author", firstName: first, lastName: last };
-      });
-      const tags = tagsText.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+      const isSection = itemType === "bookSection";
       const r = await callTool<{ ok: boolean; item?: SimpleItem; error?: string }>("zotero_create_item", {
         itemType,
-        title,
-        creators,
-        date:             date || undefined,
-        publicationTitle: publicationTitle || undefined,
-        DOI:              doi || undefined,
-        url:              url || undefined,
-        abstractNote:     abstractNote || undefined,
-        tags,
-        collections:      defaultCollectionKey ? [defaultCollectionKey] : undefined,
+        title: title.trim(),
+        creators: parseCreators(authors),
+        date: date.trim() || undefined,
+        // A book section keeps the book's title in its own field
+        publicationTitle: !isSection && publication.trim() ? publication.trim() : undefined,
+        bookTitle: isSection && publication.trim() ? publication.trim() : undefined,
+        DOI: bareDoi(doi) || undefined,
+        url: url.trim() || undefined,
+        abstractNote: abstractNote.trim() || undefined,
+        tags: parseTags(tags),
+        collections: collectionKey ? [collectionKey] : undefined,
+        library,
       });
-      if (!r.ok || !r.item) {
-        setErr(r.error ?? "Failed to create item.");
-        setBusy(false); return;
-      }
+      if (!r.ok || !r.item) throw new Error(r.error ?? "Zotero did not accept the item.");
       onCreated(r.item);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setError(`The item was not saved. ${message(e)}`);
+      setBusy(false);
     }
-    setBusy(false);
   };
 
-  const row: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 3, marginBottom: 8 };
-  const input: React.CSSProperties = { padding: "6px 10px", borderRadius: 6, border: `1.5px solid ${NU_MID}`, fontSize: 13 };
-  const label: React.CSSProperties = { fontSize: 12, fontWeight: 600, color: "#555" };
-
   return (
-    <div style={{ background: "#fff", border: `1.5px solid ${NU_MID}`, borderRadius: 10, padding: 18 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-        <h3 style={{ margin: 0, color: NU_PURPLE, fontSize: 16 }}>Add item to library</h3>
-        <button onClick={onCancel} style={{ background: "transparent", border: "none", fontSize: 22, cursor: "pointer", color: "#666" }}>×</button>
-      </div>
+    <form className="card" onSubmit={submit} aria-labelledby="add-heading">
+      <h2 id="add-heading" className="detail-title">Add an item</h2>
+      <p className="meta" style={{ marginBottom: 12 }}>
+        It will be saved to {collectionKey ? `the collection “${collectionName}”` : "the library, outside any collection"}.
+      </p>
 
-      <div style={row}>
-        <label style={label}>Item type</label>
-        <select value={itemType} onChange={e => setItemType(e.target.value)} style={input}>
-          {ITEM_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
-        </select>
+      <Field label="Item type">
+        {(id) => (
+          <select id={id} className="input" value={itemType} onChange={(e) => setItemType(e.target.value)}>
+            {ITEM_TYPES.map((t) => <option key={t} value={t}>{typeLabel(t)}</option>)}
+          </select>
+        )}
+      </Field>
+      <Field label="Title (required)">
+        {(id) => <input id={id} className="input" value={title} onChange={(e) => setTitle(e.target.value)} required />}
+      </Field>
+      <Field label="Authors" hint="One per line, as “Last, First” or “First Last”.">
+        {(id) => <textarea id={id} className="input" value={authors} onChange={(e) => setAuthors(e.target.value)} rows={3} />}
+      </Field>
+      <div className="field-grid">
+        <Field label="Date" hint="For example 2024 or 2024-03-15.">
+          {(id) => <input id={id} className="input" value={date} onChange={(e) => setDate(e.target.value)} />}
+        </Field>
+        <Field label={itemType === "bookSection" ? "Book title" : "Publication"}>
+          {(id) => <input id={id} className="input" value={publication} onChange={(e) => setPublication(e.target.value)} />}
+        </Field>
+        <Field label="DOI">
+          {(id) => <input id={id} className="input" value={doi} onChange={(e) => setDoi(e.target.value)} />}
+        </Field>
+        <Field label="Web address">
+          {(id) => <input id={id} className="input" type="url" value={url} onChange={(e) => setUrl(e.target.value)} />}
+        </Field>
       </div>
-      <div style={row}>
-        <label style={label}>Title *</label>
-        <input value={title} onChange={e => setTitle(e.target.value)} style={input} />
-      </div>
-      <div style={row}>
-        <label style={label}>Authors (one per line, "Last, First" or "First Last")</label>
-        <textarea value={authorsText} onChange={e => setAuthorsText(e.target.value)} rows={3} style={{ ...input, resize: "vertical" }} />
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-        <div style={row}>
-          <label style={label}>Date</label>
-          <input value={date} onChange={e => setDate(e.target.value)} placeholder="2024 or 2024-03-15" style={input} />
-        </div>
-        <div style={row}>
-          <label style={label}>Publication</label>
-          <input value={publicationTitle} onChange={e => setPublicationTitle(e.target.value)} style={input} />
-        </div>
-        <div style={row}>
-          <label style={label}>DOI</label>
-          <input value={doi} onChange={e => setDoi(e.target.value)} style={input} />
-        </div>
-        <div style={row}>
-          <label style={label}>URL</label>
-          <input value={url} onChange={e => setUrl(e.target.value)} style={input} />
-        </div>
-      </div>
-      <div style={row}>
-        <label style={label}>Abstract</label>
-        <textarea value={abstractNote} onChange={e => setAbstractNote(e.target.value)} rows={4} style={{ ...input, resize: "vertical" }} />
-      </div>
-      <div style={row}>
-        <label style={label}>Tags (comma-separated)</label>
-        <input value={tagsText} onChange={e => setTagsText(e.target.value)} style={input} />
-      </div>
+      <Field label="Abstract">
+        {(id) => <textarea id={id} className="input" value={abstractNote} onChange={(e) => setAbstractNote(e.target.value)} rows={4} />}
+      </Field>
+      <Field label="Tags" hint="Separate tags with commas.">
+        {(id) => <input id={id} className="input" value={tags} onChange={(e) => setTags(e.target.value)} />}
+      </Field>
 
-      {defaultCollectionKey && (
-        <div style={{ fontSize: 12, color: "#555", marginBottom: 8 }}>
-          Will be added to the selected collection.
-        </div>
-      )}
+      {error && <div className="error" role="alert">{error}</div>}
 
-      {err && (
-        <div role="alert" style={{ padding: "6px 10px", background: "#fef2f2", color: "#8b0000", borderRadius: 6, fontSize: 12, marginBottom: 8 }}>
-          ⚠️ {err}
-        </div>
-      )}
-
-      <div style={{ display: "flex", gap: 8 }}>
-        <button onClick={submit} disabled={busy || !title.trim()} style={smallBtn(busy || !title.trim())}>
-          {busy ? "Saving…" : "Save item"}
-        </button>
-        <button onClick={onCancel} style={{ ...smallBtn(false), background: "#fff", color: NU_PURPLE, border: `1.5px solid ${NU_PURPLE}` }}>Cancel</button>
+      <div className="button-row">
+        <button type="submit" className="button" disabled={busy || !title.trim()}>{busy ? "Saving…" : "Save item"}</button>
+        <button type="button" className="button is-plain" onClick={onCancel} disabled={busy}>Cancel</button>
       </div>
-    </div>
+    </form>
   );
 }
 
-// ── Main App ───────────────────────────────────────────────────────────────────
+// ── The app ──────────────────────────────────────────────────────────────────
 function ZoteroApp() {
-  const [libraries,       setLibraries]       = useState<Library[]>([]);
-  const [libraryId,       setLibraryId]       = useState<string>(""); // "user" or a group ID
-  const [collections,     setCollections]     = useState<Collection[]>([]);
-  const [selectedCol,     setSelectedCol]     = useState<string | null>(null);
-  const [query,           setQuery]           = useState("");
-  const [items,           setItems]           = useState<SimpleItem[]>([]);
-  const [total,           setTotal]           = useState(0);
-  const [start,           setStart]           = useState(0);
-  const [loading,         setLoading]         = useState(false);
-  const [error,           setError]           = useState("");
-  const [detail,          setDetail]          = useState<ItemDetail | null>(null);
-  const [addingItem,      setAddingItem]      = useState(false);
-  const initRef = useRef(false);
+  const [libraries, setLibraries] = useState<Library[]>([]);
+  const [libraryId, setLibraryId] = useState(""); // "user" or a group ID
+  const [collections, setCollections] = useState<Collection[]>([]);
+  const [selectedCol, setSelectedCol] = useState<string | null>(null);
+  const [typed, setTyped] = useState(""); // what is in the search box
+  const [query, setQuery] = useState(""); // the search the list is showing
+  const [items, setItems] = useState<SimpleItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [start, setStart] = useState(0);
+  const [ready, setReady] = useState(false); // the first list has arrived
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [blockedLink, setBlockedLink] = useState("");
+  const [detail, setDetail] = useState<ItemDetail | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [sidebarShut, setSidebarShut] = useState(true); // only matters on a narrow view
+  const [openBranches, setOpenBranches] = useState<Set<string>>(new Set());
+  const [colFilter, setColFilter] = useState("");
+  const started = useRef(false);
+  const latest = useRef(0); // the newest list request, so an older reply cannot overwrite it
 
-  // ── Init ──────────────────────────────────────────────────────────────────
+  const runSearch = async (lib: string, startOffset: number, colKey: string | null, q: string) => {
+    const request = ++latest.current;
+    setLoading(true);
+    setError("");
+    try {
+      const r = await callTool<SearchResult>("zotero_search", {
+        query: q || undefined,
+        collectionKey: colKey || undefined,
+        limit: PAGE_SIZE,
+        start: startOffset,
+        library: lib,
+      });
+      if (request !== latest.current) return;
+      setItems(r.items);
+      setTotal(r.totalResults);
+      setStart(startOffset);
+      setQuery(q);
+    } catch (e) {
+      if (request !== latest.current) return;
+      setError(`The items could not be loaded. ${message(e)}`);
+    }
+    setLoading(false);
+    setReady(true);
+  };
+
+  // Start: find the libraries, then open the first
   useEffect(() => {
-    if (initRef.current) return;
-    initRef.current = true;
-    mcpApp.connect();
+    if (started.current) return;
+    started.current = true;
     (async () => {
       try {
-        const libResp = await callTool<{ libraries: Library[] }>("zotero_list_libraries", {});
-        setLibraries(libResp.libraries);
-        const firstLib = libResp.libraries[0];
-        if (firstLib) {
-          setLibraryId(firstLib.type === "user" ? "user" : firstLib.id);
+        const { libraries: libs, defaultLibrary } = await callTool<{ libraries: Library[]; defaultLibrary?: string }>("zotero_list_libraries", {});
+        setLibraries(libs);
+        if (libs.length === 0) {
+          setError("No Zotero library is set up. Set ZOTERO_USER_ID, or ZOTERO_GROUP_IDS, where the server is configured.");
+          setReady(true);
+          return;
         }
+        const idOf = (l: Library): string => (l.type === "user" ? "user" : l.id);
+        const preferred = libs.find((l) => idOf(l) === defaultLibrary) ?? libs.find((l) => l.type === "user") ?? libs[0];
+        setLibraryId(idOf(preferred));
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(`Could not reach the Zotero server. ${message(e)}`);
+        setReady(true);
       }
     })();
   }, []);
 
-  // Load collections + items whenever library changes
+  // A change of library starts again from its top
   useEffect(() => {
     if (!libraryId) return;
+    setSelectedCol(null);
+    setDetail(null);
+    setAdding(false);
+    setTyped("");
+    setCollections([]);
+    setOpenBranches(new Set());
+    setColFilter("");
+    setNotice("");
     (async () => {
       try {
-        setSelectedCol(null);
-        setDetail(null);
-        const colResp = await callTool<{ collections: Collection[] }>("zotero_list_collections", { library: libraryId });
-        setCollections(colResp.collections);
+        const r = await callTool<{ collections: Collection[] }>("zotero_list_collections", { library: libraryId });
+        setCollections(r.collections);
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(`The collections could not be loaded. ${message(e)}`);
       }
     })();
-    runSearch(0, null, "");
+    void runSearch(libraryId, 0, null, "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [libraryId]);
 
   const tree = useMemo(() => buildTree(collections), [collections]);
+  const path = useMemo(() => collectionPath(collections, selectedCol), [collections, selectedCol]);
+  const collectionName = path[path.length - 1] ?? "All items";
+  const matches = useMemo(() => filterCollections(collections, colFilter), [collections, colFilter]);
 
-  const runSearch = async (startOffset: number, colKey: string | null, q: string) => {
-    setLoading(true); setError(""); setDetail(null);
-    try {
-      const r = await callTool<SearchResult>("zotero_search", {
-        query:         q || undefined,
-        collectionKey: colKey || undefined,
-        limit:         PAGE_SIZE,
-        start:         startOffset,
-        library:       libraryId,
-      });
-      setItems(r.items);
-      setTotal(r.totalResults);
-      setStart(startOffset);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-    setLoading(false);
+  const toggleBranch = (key: string) => {
+    setOpenBranches((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   };
 
   const selectCollection = (key: string | null) => {
     setSelectedCol(key);
-    runSearch(0, key, query);
+    // The branches above the chosen collection are opened, so it can be seen in the tree
+    setOpenBranches((prev) => new Set([...prev, ...ancestorKeys(collections, key)]));
+    setColFilter("");
+    setDetail(null);
+    setAdding(false);
+    setNotice("");
+    setSidebarShut(true);
+    void runSearch(libraryId, 0, key, query);
   };
 
-  const openItem = async (item: SimpleItem) => {
-    setLoading(true); setError("");
+  const submitSearch = (event: FormEvent) => {
+    event.preventDefault();
+    setDetail(null);
+    setAdding(false);
+    setNotice("");
+    void runSearch(libraryId, 0, selectedCol, typed.trim());
+  };
+
+  const clearSearch = () => {
+    setTyped("");
+    void runSearch(libraryId, 0, selectedCol, "");
+  };
+
+  const loadItem = async (key: string) => {
+    setLoading(true);
+    setError("");
     try {
-      const r = await callTool<ItemDetail>("zotero_get_item", {
-        itemKey:      item.key,
-        withChildren: true,
-        library:      libraryId,
-      });
-      setDetail(r);
+      setDetail(await callTool<ItemDetail>("zotero_get_item", { itemKey: key, withChildren: true, library: libraryId }));
+      window.scrollTo({ top: 0 });
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(`The item could not be opened. ${message(e)}`);
     }
     setLoading(false);
   };
 
-  const refreshOpenItem = async () => {
-    if (!detail) return;
-    const r = await callTool<ItemDetail>("zotero_get_item", {
-      itemKey:      detail.item.key,
-      withChildren: true,
-      library:      libraryId,
-    });
-    setDetail(r);
+  // Links are opened by the host: a view in a sandboxed frame may not open them itself.
+  // If the host refuses, the address is shown so it can still be copied.
+  const openLink = async (event: MouseEvent) => {
+    const anchor = (event.target as Element | null)?.closest?.("a[href]");
+    const url = anchor?.getAttribute("href") ?? "";
+    if (!anchor || !isWebUrl(url)) return;
+    event.preventDefault();
+    try {
+      const result = await mcpApp.openLink({ url });
+      setBlockedLink(result.isError ? url : "");
+    } catch {
+      setBlockedLink(url);
+    }
   };
 
-  const currentColName = selectedCol
-    ? collections.find(c => c.key === selectedCol)?.name ?? ""
-    : "All items";
-
-  const page     = Math.floor(start / PAGE_SIZE) + 1;
-  const maxPage  = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const view = detail ? "detail" : adding ? "add" : "list";
+  const shown = rangeText(start, items.length, total);
 
   return (
-    <div style={{ fontFamily: "'Segoe UI', system-ui, sans-serif", minHeight: "100vh", background: BG_PAGE }}>
-      {/* Header */}
-      <header style={{ background: NU_PURPLE, color: "#fff", padding: "14px 24px",
-        display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span style={{ fontSize: 24 }}>📚</span>
-          <div>
-            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: 0.5, lineHeight: 1.2 }}>Zotero Library</h1>
-            <p style={{ margin: 0, fontSize: 12, opacity: 0.85 }}>Browse · Search · Read · Add</p>
-          </div>
-        </div>
+    <div className="app" onClick={openLink}>
+      <header className="app-head">
+        <span className="app-mark">Zotero library</span>
         {libraries.length > 1 && (
-          <select
-            value={libraryId}
-            onChange={e => setLibraryId(e.target.value)}
-            style={{ padding: "5px 10px", borderRadius: 6, border: "none", fontSize: 13, fontWeight: 600 }}
-          >
-            {libraries.map(l => (
-              <option key={`${l.type}-${l.id}`} value={l.type === "user" ? "user" : l.id}>{l.label}</option>
-            ))}
-          </select>
+          <>
+            <label className="visually-hidden" htmlFor="library">Library</label>
+            <select id="library" className="input" value={libraryId} onChange={(e) => setLibraryId(e.target.value)}>
+              {libraries.map((l) => (
+                <option key={`${l.type}-${l.id}`} value={l.type === "user" ? "user" : l.id}>{l.label}</option>
+              ))}
+            </select>
+          </>
         )}
+        <span className="brand-note">Unofficial app · your data from Zotero</span>
       </header>
 
-      <main style={{ display: "grid", gridTemplateColumns: "260px 1fr", gap: 0, minHeight: "calc(100vh - 60px)" }}>
-        {/* Sidebar */}
-        <aside style={{ background: "#fff", borderRight: `1px solid ${NU_LIGHT}`, padding: "16px 10px", overflowY: "auto" }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: "#555", textTransform: "uppercase", letterSpacing: 0.5, padding: "0 8px 8px" }}>
-            Collections
-          </div>
-          <button
-            onClick={() => selectCollection(null)}
-            style={{
-              display: "block", width: "100%", textAlign: "left",
-              padding: "4px 8px",
-              background: selectedCol === null ? NU_PURPLE : "transparent",
-              color: selectedCol === null ? "#fff" : "#1a1a2e",
-              border: "none", cursor: "pointer", fontSize: 13, borderRadius: 4, marginBottom: 4,
-            }}
-          >
-            📂 All items
+      <div className="layout">
+        <nav className={`sidebar${sidebarShut ? " is-shut" : ""}`} aria-label="Collections">
+          <button type="button" className="sidebar-toggle" aria-expanded={!sidebarShut} onClick={() => setSidebarShut(!sidebarShut)}>
+            <span>Collection: <strong>{collectionName}</strong></span>
+            <span aria-hidden="true">{sidebarShut ? "Change" : "Close"}</span>
           </button>
-          <CollectionTree nodes={tree} selected={selectedCol} onSelect={selectCollection} />
-        </aside>
+          <div className="sidebar-body">
+            <h2 className="section-label">Collections</h2>
+            {collections.length > 12 && (
+              <div className="tree-filter">
+                <label className="visually-hidden" htmlFor="col-filter">Find a collection</label>
+                <input id="col-filter" className="input" type="search" value={colFilter} autoComplete="off"
+                  onChange={(e) => setColFilter(e.target.value)} placeholder={`Find among ${collections.length.toLocaleString("en-US")}`} />
+              </div>
+            )}
+            {colFilter.trim() ? (
+              matches.length === 0 ? <p className="meta tree-empty">No collection has that name.</p> : (
+                <ul className="tree">
+                  {matches.map((m) => (
+                    <li key={m.key}>
+                      <button type="button" className={`tree-item${selectedCol === m.key ? " is-current" : ""}`}
+                        aria-current={selectedCol === m.key ? "true" : undefined} onClick={() => selectCollection(m.key)}>
+                        <span className="tree-name">
+                          {m.name}
+                          {m.within && <span className="tree-within">{m.within}</span>}
+                        </span>
+                        <span className="tree-count" aria-label={`${m.numItems} items`}>{m.numItems.toLocaleString("en-US")}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )
+            ) : (
+              <>
+                <div className="tree-row">
+                  <span className="tree-toggle" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className={`tree-item${selectedCol === null ? " is-current" : ""}`}
+                    aria-current={selectedCol === null ? "true" : undefined}
+                    onClick={() => selectCollection(null)}
+                  >
+                    <span className="tree-name">All items</span>
+                  </button>
+                </div>
+                <CollectionTree nodes={tree} selected={selectedCol} open={openBranches} onToggle={toggleBranch} onSelect={selectCollection} />
+              </>
+            )}
+          </div>
+        </nav>
 
-        {/* Main panel */}
-        <section style={{ padding: 20, overflowY: "auto" }}>
-          {/* Toolbar */}
-          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12, flexWrap: "wrap" }}>
-            <h2 style={{ margin: 0, fontSize: 18, color: NU_PURPLE, flexShrink: 0 }}>{currentColName}</h2>
-            <span style={{ fontSize: 12, color: "#555" }}>
-              {total > 0 ? `${total} items` : loading ? "Loading…" : "0 items"}
-            </span>
-            <div style={{ flex: 1 }} />
-            <input
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              onKeyDown={e => e.key === "Enter" && runSearch(0, selectedCol, query)}
-              placeholder="Search this scope…"
-              style={{ padding: "6px 12px", borderRadius: 6, border: `1.5px solid ${NU_MID}`, fontSize: 13, minWidth: 220 }}
-            />
-            <button onClick={() => runSearch(0, selectedCol, query)} style={smallBtn(false)}>Search</button>
-            <button onClick={() => setAddingItem(true)}
-              style={{ ...smallBtn(false), background: "#fff", color: NU_PURPLE, border: `1.5px solid ${NU_PURPLE}` }}>
-              + Add item
-            </button>
+        <main>
+          <div className="toolbar">
+            <div className="toolbar-title">
+              {path.length > 1 && <div className="crumbs">{path.slice(0, -1).join(" › ")}</div>}
+              <h1>{collectionName}</h1>
+              <div className="count" role="status">
+                {!ready ? "Loading…" : query ? `${shown} matching “${query}”` : shown}
+              </div>
+            </div>
+            <form className="search" role="search" onSubmit={submitSearch}>
+              <label className="visually-hidden" htmlFor="search">Search {collectionName}</label>
+              <input id="search" className="input" type="search" value={typed} onChange={(e) => setTyped(e.target.value)}
+                placeholder={`Search ${selectedCol ? "this collection" : "all items"}`} autoComplete="off" />
+              <button type="submit" className="button" disabled={!libraryId}>Search</button>
+              {query && <button type="button" className="button is-plain" onClick={clearSearch}>Clear</button>}
+              {view === "list" && (
+                <button type="button" className="button is-quiet" disabled={!libraryId}
+                  onClick={() => { setAdding(true); setNotice(""); }}>
+                  Add item
+                </button>
+              )}
+            </form>
           </div>
 
-          {error && (
-            <div role="alert" style={{ padding: "8px 12px", background: "#fef2f2", color: "#8b0000", borderRadius: 6, fontSize: 13, marginBottom: 12 }}>
-              ⚠️ {error}
+          {error && <div className="error" role="alert">{error}</div>}
+          {notice && <div className="success" role="status">{notice}</div>}
+          {blockedLink && (
+            <div className="notice" role="status">
+              The link could not be opened from here. Copy it instead: <code>{blockedLink}</code>{" "}
+              <CopyButton text={blockedLink} />
             </div>
           )}
 
-          {addingItem && (
-            <div style={{ marginBottom: 16 }}>
-              <AddItemForm
-                defaultCollectionKey={selectedCol}
-                onCreated={item => {
-                  setAddingItem(false);
-                  setItems(prev => [item, ...prev]);
-                  setTotal(t => t + 1);
-                }}
-                onCancel={() => setAddingItem(false)}
-              />
-            </div>
+          {view === "add" && (
+            <AddItemForm
+              collectionKey={selectedCol}
+              collectionName={collectionName}
+              library={libraryId}
+              onCancel={() => setAdding(false)}
+              onCreated={(item) => {
+                setAdding(false);
+                setNotice(`Added “${item.title}”.`);
+                void runSearch(libraryId, 0, selectedCol, query);
+              }}
+            />
           )}
 
-          {detail && (
-            <div style={{ marginBottom: 16 }}>
-              <ItemDetailView
-                detail={detail}
-                onClose={() => setDetail(null)}
-                onTagsUpdated={tags => {
-                  setDetail(d => d ? { ...d, item: { ...d.item, tags } } : d);
-                  setItems(its => its.map(it => it.key === detail.item.key ? { ...it, tags } : it));
-                }}
-                onNoteAdded={refreshOpenItem}
-              />
-            </div>
+          {view === "detail" && detail && (
+            <ItemDetailView
+              key={detail.item.key}
+              detail={detail}
+              library={libraryId}
+              onBack={() => setDetail(null)}
+              onTagsUpdated={(tags) => {
+                setDetail((d) => (d ? { ...d, item: { ...d.item, tags } } : d));
+                setItems((list) => list.map((i) => (i.key === detail.item.key ? { ...i, tags } : i)));
+              }}
+              onNoteAdded={() => loadItem(detail.item.key)}
+            />
           )}
 
-          {/* Item list */}
-          {!detail && !addingItem && (
+          {view === "list" && (
             <>
-              {loading && items.length === 0 && (
-                <div style={{ fontSize: 13, color: "#666" }}>Loading…</div>
-              )}
-              {items.map(it => (
-                <ItemCard key={it.key} item={it} onOpen={() => openItem(it)} />
-              ))}
-              {!loading && items.length === 0 && (
-                <div style={{ fontSize: 13, color: "#666" }}>No items in this scope.</div>
-              )}
-              {total > PAGE_SIZE && (
-                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12 }}>
-                  <button
-                    onClick={() => runSearch(Math.max(0, start - PAGE_SIZE), selectedCol, query)}
-                    disabled={start === 0 || loading}
-                    style={smallBtn(start === 0 || loading)}
-                  >← Prev</button>
-                  <span style={{ fontSize: 12, color: "#555" }}>Page {page} of {maxPage}</span>
-                  <button
-                    onClick={() => runSearch(start + PAGE_SIZE, selectedCol, query)}
-                    disabled={start + PAGE_SIZE >= total || loading}
-                    style={smallBtn(start + PAGE_SIZE >= total || loading)}
-                  >Next →</button>
+              {!ready && <div className="loading"><span className="spinner" aria-hidden="true" /> Loading your library…</div>}
+              {ready && items.length === 0 && !loading && !error && (
+                <div className="empty">
+                  {query ? `Nothing in ${selectedCol ? "this collection" : "the library"} matches “${query}”.` : "There are no items here yet."}
                 </div>
+              )}
+              <ul className={`item-list${loading ? " is-busy" : ""}`} aria-busy={loading}>
+                {items.map((it) => <ItemCard key={it.key} item={it} onOpen={() => loadItem(it.key)} />)}
+              </ul>
+              {total > PAGE_SIZE && (
+                <nav className="pagination" aria-label="Pages">
+                  <button type="button" className="button" disabled={start === 0 || loading}
+                    onClick={() => runSearch(libraryId, Math.max(0, start - PAGE_SIZE), selectedCol, query)}>
+                    Previous
+                  </button>
+                  <span className="page-info">
+                    Page {Math.floor(start / PAGE_SIZE) + 1} of {Math.max(1, Math.ceil(total / PAGE_SIZE))}
+                  </span>
+                  <button type="button" className="button" disabled={start + PAGE_SIZE >= total || loading}
+                    onClick={() => runSearch(libraryId, start + PAGE_SIZE, selectedCol, query)}>
+                    Next
+                  </button>
+                </nav>
               )}
             </>
           )}
-        </section>
-      </main>
+        </main>
+      </div>
     </div>
   );
 }

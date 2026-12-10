@@ -46,6 +46,32 @@ export function listConfiguredLibraries(): Array<{ type: "user" | "group"; id: s
   return out;
 }
 
+// Group libraries are shown by name. Names are looked up once and kept; a
+// group that cannot be read keeps its number.
+const groupNames = new Map<string, string>();
+
+export async function listLibraries(): Promise<Array<{ type: "user" | "group"; id: string; label: string }>> {
+  const libs = listConfiguredLibraries();
+  await Promise.all(libs.filter(l => l.type === "group" && !groupNames.has(l.id)).map(async l => {
+    try {
+      const { body } = await zoteroFetch({ type: "group", id: l.id }, "");
+      const name = (body as { data?: { name?: unknown } }).data?.name;
+      if (typeof name === "string" && name.trim()) groupNames.set(l.id, name.trim());
+    } catch {
+      // keep the number
+    }
+  }));
+  return libs.map(l => (l.type === "group" && groupNames.has(l.id) ? { ...l, label: groupNames.get(l.id)! } : l));
+}
+
+/** The library the view opens first: "user", or a group's ID. */
+export function defaultLibraryId(): string {
+  const def = (process.env.ZOTERO_DEFAULT_LIBRARY ?? "user").trim();
+  if (def && def !== "user") return def;
+  if (process.env.ZOTERO_USER_ID) return "user";
+  return listConfiguredLibraries()[0]?.id ?? "user";
+}
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export type LibraryInput = "user" | string; // "user" or group ID
@@ -138,7 +164,7 @@ async function zoteroFetch(
   return { res, body };
 }
 
-function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
+export function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
   const d = raw.data;
   const creators = (d.creators ?? []).map(c =>
     c.name ?? [c.firstName, c.lastName].filter(Boolean).join(" ")
@@ -164,7 +190,17 @@ function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
   };
 }
 
-function noteSnippet(html: string): string {
+/** A note's HTML as plain text, with paragraphs kept as lines. */
+export function noteText(html: string, max = 4000): string {
+  const text = html
+    .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6])\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")
+    .replace(/[ \t]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{2,}/g, "\n").trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+export function noteSnippet(html: string): string {
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return text.length > 80 ? text.slice(0, 77) + "..." : text || "(empty note)";
 }
@@ -223,17 +259,19 @@ export async function getItem(
   libInput: LibraryInput | undefined,
   itemKey: string,
   opts: { withChildren?: boolean } = {},
-): Promise<{ item: SimpleItem; children?: SimpleItem[]; raw: ZoteroItemRaw }> {
+): Promise<{ item: SimpleItem; children?: SimpleItem[]; childrenRaw?: ZoteroItemRaw[]; raw: ZoteroItemRaw }> {
   const lib = resolveLibrary(libInput);
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
   const raw = body as ZoteroItemRaw;
   const item = simplifyItem(raw);
   let children: SimpleItem[] | undefined;
+  let childrenRaw: ZoteroItemRaw[] | undefined;
   if (opts.withChildren) {
     const { body: cb } = await zoteroFetch(lib, `/items/${itemKey}/children`, { query: { limit: 100 } });
-    children = (cb as ZoteroItemRaw[]).map(simplifyItem);
+    childrenRaw = cb as ZoteroItemRaw[];
+    children = childrenRaw.map(simplifyItem);
   }
-  return { item, children, raw };
+  return { item, children, childrenRaw, raw };
 }
 
 export async function getFullText(libInput: LibraryInput | undefined, itemKey: string): Promise<{ content: string; indexedPages?: number; totalPages?: number }> {
@@ -298,7 +336,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.0.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.1.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -348,7 +386,7 @@ export function createServer(): McpServer {
         }));
         return { content: [{ type: "text" as const, text: JSON.stringify({ collections: simplified }) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -373,7 +411,7 @@ export function createServer(): McpServer {
         const result = await searchItems(library, { q: query, qmode, itemType, tag, collectionKey, limit, start });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -389,11 +427,12 @@ export function createServer(): McpServer {
     },
     async ({ itemKey, withChildren, library }) => {
       try {
-        const { item, children, raw } = await getItem(library, itemKey, { withChildren });
-        // For notes, include the raw HTML note text (children only)
+        const { item, children, childrenRaw, raw } = await getItem(library, itemKey, { withChildren });
+        // Each note carries a short snippet and its text in full
+        const noteHtml = new Map((childrenRaw ?? []).map(c => [c.key, String(c.data.note ?? "")]));
         const notes = (children ?? [])
           .filter(c => c.itemType === "note")
-          .map(c => ({ key: c.key, snippet: c.title, tags: c.tags }));
+          .map(c => ({ key: c.key, snippet: c.title, text: noteText(noteHtml.get(c.key) ?? ""), tags: c.tags }));
         const attachments = (children ?? [])
           .filter(c => c.itemType === "attachment")
           .map(c => ({ key: c.key, title: c.title, url: c.url, tags: c.tags }));
@@ -404,7 +443,7 @@ export function createServer(): McpServer {
           raw: raw.data, // full data payload so callers can read every field
         }) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -422,7 +461,7 @@ export function createServer(): McpServer {
         const data = await getFullText(library, itemKey);
         return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -482,7 +521,7 @@ export function createServer(): McpServer {
           failed: result.failed,
         }) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -519,7 +558,7 @@ export function createServer(): McpServer {
           error: firstFail?.message ?? "Unknown failure",
         }) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -538,7 +577,7 @@ export function createServer(): McpServer {
         const result = await addTags(library, itemKey, tags);
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, ...result }) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -553,7 +592,7 @@ export function createServer(): McpServer {
         const tmpl = await getItemTemplate(itemType);
         return { content: [{ type: "text" as const, text: JSON.stringify({ template: tmpl }) }] };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }
     },
   );
@@ -564,7 +603,7 @@ export function createServer(): McpServer {
     "List the libraries this server has been configured to access (personal + groups).",
     {},
     async () => {
-      return { content: [{ type: "text" as const, text: JSON.stringify({ libraries: listConfiguredLibraries() }) }] };
+      return { content: [{ type: "text" as const, text: JSON.stringify({ libraries: await listLibraries(), defaultLibrary: defaultLibraryId() }) }] };
     },
   );
 
