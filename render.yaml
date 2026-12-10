@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: zotero-mcp-app
+    runtime: node
+    buildCommand: npm install && npm run build
+    startCommand: node dist/main.js
+    plan: free
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ZOTERO_API_KEY
+        sync: false
+      - key: ZOTERO_USER_ID
+        sync: false
+      - key: ZOTERO_GROUP_IDS
+        sync: false

@@ -1,0 +1,588 @@
+import {
+  registerAppResource,
+  registerAppTool,
+  RESOURCE_MIME_TYPE,
+} from "@modelcontextprotocol/ext-apps/server";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+
+const DIST_DIR = import.meta.dirname.endsWith("dist")
+  ? import.meta.dirname
+  : path.join(import.meta.dirname, "dist");
+const ZOTERO_API    = "https://api.zotero.org";
+const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
+
+// ── Config ────────────────────────────────────────────────────────────────────
+
+function requireEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`${name} is not set`);
+  return v;
+}
+
+function getDefaultLibrary(): LibrarySpec {
+  const def = (process.env.ZOTERO_DEFAULT_LIBRARY ?? "user").trim();
+  if (def === "user" || def === "") return { type: "user", id: requireEnv("ZOTERO_USER_ID") };
+  return { type: "group", id: def };
+}
+
+function resolveLibrary(input?: LibraryInput): LibrarySpec {
+  if (!input) return getDefaultLibrary();
+  if (input === "user") return { type: "user", id: requireEnv("ZOTERO_USER_ID") };
+  // Group ID as string
+  return { type: "group", id: String(input) };
+}
+
+export function listConfiguredLibraries(): Array<{ type: "user" | "group"; id: string; label: string }> {
+  const out: Array<{ type: "user" | "group"; id: string; label: string }> = [];
+  if (process.env.ZOTERO_USER_ID) {
+    out.push({ type: "user", id: process.env.ZOTERO_USER_ID, label: "My Library" });
+  }
+  const groups = (process.env.ZOTERO_GROUP_IDS ?? "")
+    .split(",").map(s => s.trim()).filter(Boolean);
+  for (const g of groups) out.push({ type: "group", id: g, label: `Group ${g}` });
+  return out;
+}
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export type LibraryInput = "user" | string; // "user" or group ID
+interface LibrarySpec { type: "user" | "group"; id: string; }
+
+interface ZoteroCollection {
+  key: string;
+  version: number;
+  data: { key: string; name: string; parentCollection: string | false; };
+  meta?: { numItems?: number; numCollections?: number; };
+}
+
+interface ZoteroItemRaw {
+  key: string;
+  version: number;
+  data: Record<string, unknown> & {
+    itemType: string;
+    title?: string;
+    creators?: Array<{ creatorType: string; firstName?: string; lastName?: string; name?: string }>;
+    abstractNote?: string;
+    date?: string;
+    publicationTitle?: string;
+    bookTitle?: string;
+    DOI?: string;
+    url?: string;
+    tags?: Array<{ tag: string; type?: number }>;
+    collections?: string[];
+    parentItem?: string;
+    note?: string;
+    linkMode?: string;
+    contentType?: string;
+    filename?: string;
+  };
+  meta?: { creatorSummary?: string; parsedDate?: string; numChildren?: number };
+}
+
+export interface SimpleItem {
+  key: string;
+  version: number;
+  itemType: string;
+  title: string;
+  creators: string[];
+  year: string;
+  publicationTitle: string;
+  abstractNote: string;
+  doi: string;
+  url: string;
+  tags: string[];
+  collections: string[];
+  parentItem?: string;
+  numChildren: number;
+  dateAdded?: string;
+  dateModified?: string;
+}
+
+// ── Zotero helpers ────────────────────────────────────────────────────────────
+
+function prefix(lib: LibrarySpec): string {
+  return lib.type === "user" ? `/users/${lib.id}` : `/groups/${lib.id}`;
+}
+
+async function zoteroFetch(
+  lib: LibrarySpec,
+  endpoint: string,
+  opts: { method?: string; body?: unknown; query?: Record<string, string | number | undefined>; extraHeaders?: Record<string, string> } = {},
+): Promise<{ res: Response; body: unknown }> {
+  const apiKey = requireEnv("ZOTERO_API_KEY");
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(opts.query ?? {})) {
+    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+  }
+  const url = `${ZOTERO_API}${prefix(lib)}${endpoint}${qs.toString() ? "?" + qs.toString() : ""}`;
+  const headers: Record<string, string> = {
+    "Zotero-API-Key":     apiKey,
+    "Zotero-API-Version": "3",
+    ...(opts.extraHeaders ?? {}),
+  };
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(url, {
+    method:  opts.method ?? "GET",
+    headers,
+    body:    opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Zotero API ${res.status} ${res.statusText}: ${text.slice(0, 300)}`);
+  }
+  const ct = res.headers.get("content-type") ?? "";
+  const body = ct.includes("json") ? await res.json() : await res.text();
+  return { res, body };
+}
+
+function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
+  const d = raw.data;
+  const creators = (d.creators ?? []).map(c =>
+    c.name ?? [c.firstName, c.lastName].filter(Boolean).join(" ")
+  ).filter(Boolean) as string[];
+  const year = (d.date ?? raw.meta?.parsedDate ?? "").match(/\b(1[89]\d{2}|20\d{2})\b/)?.[1] ?? "";
+  return {
+    key:              raw.key,
+    version:          raw.version,
+    itemType:         d.itemType,
+    title:            d.title ?? (d.itemType === "note" ? noteSnippet(String(d.note ?? "")) : "(untitled)"),
+    creators,
+    year,
+    publicationTitle: d.publicationTitle ?? d.bookTitle ?? "",
+    abstractNote:     d.abstractNote ?? "",
+    doi:              d.DOI ?? "",
+    url:              d.url ?? "",
+    tags:             (d.tags ?? []).map(t => t.tag),
+    collections:      d.collections ?? [],
+    parentItem:       d.parentItem,
+    numChildren:      raw.meta?.numChildren ?? 0,
+    dateAdded:        (d as Record<string, unknown>).dateAdded as string | undefined,
+    dateModified:     (d as Record<string, unknown>).dateModified as string | undefined,
+  };
+}
+
+function noteSnippet(html: string): string {
+  const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return text.length > 80 ? text.slice(0, 77) + "..." : text || "(empty note)";
+}
+
+// ── Public API helpers (callable from main.ts + UI) ───────────────────────────
+
+export async function listCollections(libInput?: LibraryInput): Promise<ZoteroCollection[]> {
+  const lib = resolveLibrary(libInput);
+  const all: ZoteroCollection[] = [];
+  let start = 0;
+  while (true) {
+    const { body } = await zoteroFetch(lib, "/collections", { query: { limit: 100, start } });
+    const batch = body as ZoteroCollection[];
+    all.push(...batch);
+    if (batch.length < 100) break;
+    start += batch.length;
+  }
+  return all;
+}
+
+export async function searchItems(
+  libInput: LibraryInput | undefined,
+  params: { q?: string; qmode?: "titleCreatorYear" | "everything"; itemType?: string; tag?: string | string[]; collectionKey?: string; limit?: number; start?: number; includeAttachments?: boolean; sort?: string },
+): Promise<{ items: SimpleItem[]; totalResults: number; hasMore: boolean }> {
+  const lib = resolveLibrary(libInput);
+  const limit = Math.min(Math.max(params.limit ?? 25, 1), 100);
+  const start = Math.max(params.start ?? 0, 0);
+  const tagParam = Array.isArray(params.tag) ? params.tag.join(" && ") : params.tag;
+
+  // Exclude attachments by default to keep results useful
+  let itemType = params.itemType;
+  if (!itemType && !params.includeAttachments) itemType = "-attachment";
+
+  const endpoint = params.collectionKey
+    ? `/collections/${params.collectionKey}/items/top`
+    : `/items/top`;
+
+  const { res, body } = await zoteroFetch(lib, endpoint, {
+    query: {
+      q:        params.q,
+      qmode:    params.qmode ?? "everything",
+      itemType,
+      tag:      tagParam,
+      limit,
+      start,
+      sort:     params.sort ?? "dateModified",
+    },
+  });
+  const raw = body as ZoteroItemRaw[];
+  const totalResults = parseInt(res.headers.get("Total-Results") ?? String(raw.length), 10);
+  const items = raw.map(simplifyItem);
+  return { items, totalResults, hasMore: start + items.length < totalResults };
+}
+
+export async function getItem(
+  libInput: LibraryInput | undefined,
+  itemKey: string,
+  opts: { withChildren?: boolean } = {},
+): Promise<{ item: SimpleItem; children?: SimpleItem[]; raw: ZoteroItemRaw }> {
+  const lib = resolveLibrary(libInput);
+  const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
+  const raw = body as ZoteroItemRaw;
+  const item = simplifyItem(raw);
+  let children: SimpleItem[] | undefined;
+  if (opts.withChildren) {
+    const { body: cb } = await zoteroFetch(lib, `/items/${itemKey}/children`, { query: { limit: 100 } });
+    children = (cb as ZoteroItemRaw[]).map(simplifyItem);
+  }
+  return { item, children, raw };
+}
+
+export async function getFullText(libInput: LibraryInput | undefined, itemKey: string): Promise<{ content: string; indexedPages?: number; totalPages?: number }> {
+  const lib = resolveLibrary(libInput);
+  try {
+    const { body } = await zoteroFetch(lib, `/items/${itemKey}/fulltext`);
+    const j = body as { content?: string; indexedPages?: number; totalPages?: number };
+    return { content: j.content ?? "", indexedPages: j.indexedPages, totalPages: j.totalPages };
+  } catch (e) {
+    if (String(e).includes("404")) return { content: "" };
+    throw e;
+  }
+}
+
+export async function createItems(
+  libInput: LibraryInput | undefined,
+  items: Array<Record<string, unknown>>,
+): Promise<{ successful: Record<string, ZoteroItemRaw>; failed: Record<string, { code: number; message: string }>; unchanged: Record<string, unknown> }> {
+  const lib = resolveLibrary(libInput);
+  const { body } = await zoteroFetch(lib, `/items`, { method: "POST", body: items });
+  const j = body as {
+    successful: Record<string, ZoteroItemRaw>;
+    failed:     Record<string, { code: number; message: string }>;
+    unchanged:  Record<string, unknown>;
+  };
+  return j;
+}
+
+export async function getItemTemplate(itemType: string): Promise<Record<string, unknown>> {
+  const url = `${ZOTERO_API}/items/new?itemType=${encodeURIComponent(itemType)}`;
+  const res = await fetch(url, { headers: { "Zotero-API-Version": "3" } });
+  if (!res.ok) throw new Error(`Template fetch failed: ${res.status}`);
+  return await res.json() as Record<string, unknown>;
+}
+
+// Fetch existing tags on an item so we can merge when patching (additive writes)
+async function fetchItemVersionAndTags(lib: LibrarySpec, itemKey: string): Promise<{ version: number; tags: string[] }> {
+  const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
+  const raw = body as ZoteroItemRaw;
+  return { version: raw.version, tags: (raw.data.tags ?? []).map(t => t.tag) };
+}
+
+export async function addTags(libInput: LibraryInput | undefined, itemKey: string, newTags: string[]): Promise<{ added: string[]; allTags: string[] }> {
+  const lib = resolveLibrary(libInput);
+  const { version, tags: existing } = await fetchItemVersionAndTags(lib, itemKey);
+  const merged = [...new Set([...existing, ...newTags.map(t => t.trim()).filter(Boolean)])];
+  const added  = merged.filter(t => !existing.includes(t));
+  if (!added.length) return { added: [], allTags: existing };
+  await zoteroFetch(lib, `/items/${itemKey}`, {
+    method: "PATCH",
+    body:   { tags: merged.map(tag => ({ tag })) },
+    extraHeaders: { "If-Unmodified-Since-Version": String(version) },
+  });
+  return { added, allTags: merged };
+}
+
+// ── Tool input schemas (shared between tool + REST) ───────────────────────────
+
+const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
+  .describe('Target library: "user" for personal library or a numeric group ID. Defaults to ZOTERO_DEFAULT_LIBRARY.');
+
+// ── Server factory ────────────────────────────────────────────────────────────
+
+export function createServer(): McpServer {
+  const server = new McpServer({ name: "Zotero Library", version: "1.0.0" });
+
+  // ── Trigger tool — opens the UI ──────────────────────────────────────────────
+  registerAppTool(
+    server,
+    "zotero_open",
+    {
+      title: "Open Zotero Library",
+      description:
+        "Opens the Zotero Library interface for browsing collections, searching items, viewing notes and attachments, " +
+        "and adding items. Use when the user wants to explore their Zotero library or work visually with a specific collection.",
+      inputSchema: {},
+      _meta: { ui: { resourceUri: RESOURCE_URI } },
+    },
+    async () => ({
+      content: [{ type: "text" as const, text: [
+        "Zotero Library UI is open.",
+        "",
+        "Configured libraries:",
+        ...listConfiguredLibraries().map(l => `  • ${l.label} (${l.type} ${l.id})`),
+        "",
+        "Core MCP tools available to call directly:",
+        "  zotero_list_collections  — browse the folder tree",
+        "  zotero_search            — search items (optional collectionKey filter)",
+        "  zotero_get_item          — fetch a single item + children (notes, attachments)",
+        "  zotero_get_fulltext      — extracted PDF text for an attachment",
+        "  zotero_create_item       — add a new item (journalArticle, book, webpage, ...)",
+        "  zotero_add_note          — attach an HTML note to an item",
+        "  zotero_add_tags          — tag an existing item",
+      ].join("\n") }],
+    }),
+  );
+
+  // ── list_collections ─────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_list_collections",
+    "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side.",
+    { library: LibrarySchema },
+    async ({ library }) => {
+      try {
+        const cols = await listCollections(library);
+        const simplified = cols.map(c => ({
+          key:              c.key,
+          name:             c.data.name,
+          parentCollection: c.data.parentCollection || null,
+          numItems:         c.meta?.numItems ?? 0,
+          numCollections:   c.meta?.numCollections ?? 0,
+        }));
+        return { content: [{ type: "text" as const, text: JSON.stringify({ collections: simplified }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── search ───────────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_search",
+    "Search Zotero items. Returns simplified metadata (title, creators, year, abstract, tags, DOI). " +
+    "Scope to a single collection by passing collectionKey. Excludes attachments by default.",
+    {
+      query:         z.string().optional().describe("Quick-search terms (matches across title, creators, tags, abstract when qmode=everything)"),
+      qmode:         z.enum(["titleCreatorYear", "everything"]).optional().describe("Search mode — 'everything' also searches tags and notes"),
+      itemType:      z.string().optional().describe("Filter to one item type, e.g. 'journalArticle', 'book', 'thesis'"),
+      tag:           z.string().optional().describe("Filter by tag (exact match)"),
+      collectionKey: z.string().optional().describe("Restrict to items in this collection"),
+      limit:         z.number().int().min(1).max(100).optional().default(25),
+      start:         z.number().int().min(0).optional().default(0),
+      library:       LibrarySchema,
+    },
+    async ({ query, qmode, itemType, tag, collectionKey, limit, start, library }) => {
+      try {
+        const result = await searchItems(library, { q: query, qmode, itemType, tag, collectionKey, limit, start });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── get_item ─────────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_get_item",
+    "Fetch one Zotero item and optionally its children (notes + attachments). Useful for reading notes and the full abstract.",
+    {
+      itemKey:      z.string().describe("8-character Zotero item key (e.g. ABCD1234)"),
+      withChildren: z.boolean().optional().default(true).describe("Include child notes/attachments"),
+      library:      LibrarySchema,
+    },
+    async ({ itemKey, withChildren, library }) => {
+      try {
+        const { item, children, raw } = await getItem(library, itemKey, { withChildren });
+        // For notes, include the raw HTML note text (children only)
+        const notes = (children ?? [])
+          .filter(c => c.itemType === "note")
+          .map(c => ({ key: c.key, snippet: c.title, tags: c.tags }));
+        const attachments = (children ?? [])
+          .filter(c => c.itemType === "attachment")
+          .map(c => ({ key: c.key, title: c.title, url: c.url, tags: c.tags }));
+        return { content: [{ type: "text" as const, text: JSON.stringify({
+          item,
+          notes,
+          attachments,
+          raw: raw.data, // full data payload so callers can read every field
+        }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── get_fulltext ─────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_get_fulltext",
+    "Get the extracted full text of a Zotero attachment (PDF). Returns empty string if the attachment isn't indexed.",
+    {
+      itemKey: z.string().describe("Attachment item key"),
+      library: LibrarySchema,
+    },
+    async ({ itemKey, library }) => {
+      try {
+        const data = await getFullText(library, itemKey);
+        return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── create_item ──────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_create_item",
+    "Add a new item to the Zotero library. Provide itemType plus the fields dictionary — use zotero_get_template first if unsure which fields apply.",
+    {
+      itemType:       z.string().describe("Zotero item type, e.g. 'journalArticle', 'book', 'webpage', 'thesis', 'report', 'bookSection'"),
+      title:          z.string().optional(),
+      creators:       z.array(z.object({
+                         creatorType: z.string().default("author"),
+                         firstName:   z.string().optional(),
+                         lastName:    z.string().optional(),
+                         name:        z.string().optional().describe("Single-field name (for orgs) — use instead of firstName/lastName"),
+                       })).optional(),
+      date:           z.string().optional().describe("Publication date (any Zotero-parseable format, e.g. '2024-03-15' or '2024')"),
+      DOI:            z.string().optional(),
+      ISBN:           z.string().optional(),
+      url:            z.string().optional(),
+      abstractNote:   z.string().optional(),
+      publicationTitle: z.string().optional().describe("Journal name for articles; 'bookTitle' for book sections"),
+      bookTitle:      z.string().optional(),
+      publisher:      z.string().optional(),
+      place:          z.string().optional(),
+      tags:           z.array(z.string()).optional(),
+      collections:    z.array(z.string()).optional().describe("Collection keys to file this item under"),
+      extraFields:    z.record(z.unknown()).optional().describe("Any other item fields the Zotero type supports (e.g. pages, volume, issue)"),
+      library:        LibrarySchema,
+    },
+    async (args) => {
+      try {
+        const { itemType, creators, tags, collections, extraFields, library, ...fields } = args;
+        const item: Record<string, unknown> = {
+          itemType,
+          ...fields,
+          ...(creators?.length ? { creators } : {}),
+          ...(tags?.length    ? { tags: tags.map(t => ({ tag: t })) } : {}),
+          ...(collections?.length ? { collections } : {}),
+          ...(extraFields ?? {}),
+        };
+        const result = await createItems(library, [item]);
+        const firstKey = Object.keys(result.successful)[0];
+        if (firstKey) {
+          const created = result.successful[firstKey];
+          return { content: [{ type: "text" as const, text: JSON.stringify({
+            ok: true,
+            key: created.key,
+            item: simplifyItem(created),
+          }) }] };
+        }
+        const firstFail = Object.values(result.failed)[0];
+        return { content: [{ type: "text" as const, text: JSON.stringify({
+          ok: false,
+          error: firstFail?.message ?? "Unknown failure",
+          failed: result.failed,
+        }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── add_note ─────────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_add_note",
+    "Attach a child note (HTML body) to an existing Zotero item.",
+    {
+      parentItemKey: z.string().describe("Key of the item the note should be attached to"),
+      note:          z.string().describe("Note body — HTML is supported"),
+      tags:          z.array(z.string()).optional(),
+      library:       LibrarySchema,
+    },
+    async ({ parentItemKey, note, tags, library }) => {
+      try {
+        const payload: Record<string, unknown> = {
+          itemType:   "note",
+          parentItem: parentItemKey,
+          note,
+          ...(tags?.length ? { tags: tags.map(t => ({ tag: t })) } : {}),
+        };
+        const result = await createItems(library, [payload]);
+        const firstKey = Object.keys(result.successful)[0];
+        if (firstKey) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({
+            ok: true,
+            key: result.successful[firstKey].key,
+          }) }] };
+        }
+        const firstFail = Object.values(result.failed)[0];
+        return { content: [{ type: "text" as const, text: JSON.stringify({
+          ok: false,
+          error: firstFail?.message ?? "Unknown failure",
+        }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── add_tags ─────────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_add_tags",
+    "Add tags to an existing Zotero item (merges with existing tags — no duplicates).",
+    {
+      itemKey: z.string(),
+      tags:    z.array(z.string()).min(1),
+      library: LibrarySchema,
+    },
+    async ({ itemKey, tags, library }) => {
+      try {
+        const result = await addTags(library, itemKey, tags);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, ...result }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── get_template ─────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_get_template",
+    "Get the blank field template for a Zotero item type — shows every valid field name so create_item can be called correctly.",
+    { itemType: z.string().describe("e.g. 'journalArticle', 'book', 'thesis'") },
+    async ({ itemType }) => {
+      try {
+        const tmpl = await getItemTemplate(itemType);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ template: tmpl }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }] };
+      }
+    },
+  );
+
+  // ── libraries ────────────────────────────────────────────────────────────────
+  server.tool(
+    "zotero_list_libraries",
+    "List the libraries this server has been configured to access (personal + groups).",
+    {},
+    async () => {
+      return { content: [{ type: "text" as const, text: JSON.stringify({ libraries: listConfiguredLibraries() }) }] };
+    },
+  );
+
+  // ── UI resource ──────────────────────────────────────────────────────────────
+  registerAppResource(
+    server,
+    RESOURCE_URI,
+    RESOURCE_URI,
+    { mimeType: RESOURCE_MIME_TYPE },
+    async () => {
+      const html = await fs.readFile(path.join(DIST_DIR, "mcp-app.html"), "utf-8");
+      return { contents: [{ uri: RESOURCE_URI, mimeType: RESOURCE_MIME_TYPE, text: html }] };
+    },
+  );
+
+  return server;
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}

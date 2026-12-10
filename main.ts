@@ -1,0 +1,156 @@
+import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import type { Request, Response } from "express";
+import {
+  createServer,
+  listCollections,
+  searchItems,
+  getItem,
+  getFullText,
+  listConfiguredLibraries,
+  type LibraryInput,
+} from "./server.js";
+
+function setCors(res: Response): void {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+}
+
+function libParam(req: Request): LibraryInput | undefined {
+  const lib = req.query.library;
+  if (typeof lib === "string" && lib.length > 0) return lib;
+  return undefined;
+}
+
+async function startStreamableHTTPServer(): Promise<void> {
+  const port = parseInt(process.env.PORT ?? "3001", 10);
+  const app  = createMcpExpressApp({ host: "0.0.0.0" });
+
+  app.options("/api/*path", (_req: Request, res: Response) => {
+    setCors(res);
+    res.sendStatus(204);
+  });
+
+  // ── Read-only REST proxy for UI/artifacts ─────────────────────────────────────
+  app.get("/api/libraries", (_req: Request, res: Response) => {
+    setCors(res);
+    res.json({ libraries: listConfiguredLibraries() });
+  });
+
+  app.get("/api/collections", async (req: Request, res: Response) => {
+    setCors(res);
+    try {
+      const cols = await listCollections(libParam(req));
+      res.json({
+        collections: cols.map(c => ({
+          key:              c.key,
+          name:             c.data.name,
+          parentCollection: c.data.parentCollection || null,
+          numItems:         c.meta?.numItems ?? 0,
+          numCollections:   c.meta?.numCollections ?? 0,
+        })),
+      });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/search", async (req: Request, res: Response) => {
+    setCors(res);
+    try {
+      const out = await searchItems(libParam(req), {
+        q:             req.query.q ? String(req.query.q) : undefined,
+        qmode:         req.query.qmode === "titleCreatorYear" ? "titleCreatorYear" : "everything",
+        itemType:      req.query.itemType ? String(req.query.itemType) : undefined,
+        tag:           req.query.tag ? String(req.query.tag) : undefined,
+        collectionKey: req.query.collectionKey ? String(req.query.collectionKey) : undefined,
+        limit:         req.query.limit ? parseInt(String(req.query.limit), 10) : 25,
+        start:         req.query.start ? parseInt(String(req.query.start), 10) : 0,
+      });
+      res.json(out);
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/item/:key", async (req: Request, res: Response) => {
+    setCors(res);
+    try {
+      const { item, children, raw } = await getItem(libParam(req), req.params.key, { withChildren: true });
+      const notes = (children ?? []).filter(c => c.itemType === "note");
+      const attachments = (children ?? []).filter(c => c.itemType === "attachment");
+      res.json({ item, notes, attachments, raw: raw.data });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  app.get("/api/fulltext/:key", async (req: Request, res: Response) => {
+    setCors(res);
+    try {
+      res.json(await getFullText(libParam(req), req.params.key));
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  // ── MCP endpoint ─────────────────────────────────────────────────────────────
+  app.all("/mcp", async (req: Request, res: Response) => {
+    const server    = createServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on("close", () => {
+      transport.close().catch(() => {});
+      server.close().catch(() => {});
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      console.error("MCP error:", error);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error:   { code: -32603, message: "Internal server error" },
+          id:      null,
+        });
+      }
+    }
+  });
+
+  const httpServer = app.listen(port, () => {
+    console.log(`Zotero MCP App listening on http://localhost:${port}/mcp`);
+    const libs = listConfiguredLibraries();
+    if (!libs.length) {
+      console.warn("WARNING: no libraries configured. Set ZOTERO_USER_ID and/or ZOTERO_GROUP_IDS.");
+    } else {
+      console.log("Configured libraries:");
+      for (const l of libs) console.log(`  • ${l.label} (${l.type} ${l.id})`);
+    }
+  });
+
+  const shutdown = () => {
+    console.log("\nShutting down…");
+    httpServer.close(() => process.exit(0));
+  };
+  process.on("SIGINT",  shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function startStdioServer(): Promise<void> {
+  await createServer().connect(new StdioServerTransport());
+}
+
+async function main() {
+  if (process.argv.includes("--stdio")) {
+    await startStdioServer();
+  } else {
+    await startStreamableHTTPServer();
+  }
+}
+
+main().catch(e => {
+  console.error(e);
+  process.exit(1);
+});
