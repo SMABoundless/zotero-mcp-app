@@ -159,7 +159,7 @@ function ItemCard({ item, onOpen }: { item: SimpleItem; onOpen: () => void }) {
   return (
     <li className="card item-card">
       <div className="type-label">{typeLabel(item.itemType)}</div>
-      <button type="button" className="item-title" onClick={onOpen}>{item.title}</button>
+      <button type="button" className="item-title" onClick={onOpen}>{item.title || "(untitled)"}</button>
       {meta && <div className="meta">{meta}</div>}
       {item.abstractNote && (
         <p className="abstract is-clamped">{item.abstractNote.slice(0, 400)}</p>
@@ -224,7 +224,7 @@ function ItemDetailView({ detail, library, onBack, onTagsUpdated, onNoteAdded }:
       <button type="button" className="button is-plain back" onClick={onBack}>← Back to the list</button>
       <div className="card">
         <div className="type-label">{typeLabel(it.itemType)}</div>
-        <h2 className="detail-title">{it.title}</h2>
+        <h2 className="detail-title">{it.title || "(untitled)"}</h2>
         <div className="meta">
           {[it.creators.join(", "), it.year, it.publicationTitle].filter(Boolean).join(" · ")}
         </div>

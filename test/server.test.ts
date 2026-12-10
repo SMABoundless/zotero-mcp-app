@@ -80,3 +80,9 @@ test("the libraries and the one opened first come from the settings", () => {
     process.env = saved;
   }
 });
+
+test("an item with an empty title is shown as untitled, so it can still be opened", () => {
+  assert.equal(simplifyItem({ key: "BOOK0001", version: 1, data: { itemType: "book", title: "" } }).title, "(untitled)");
+  assert.equal(simplifyItem({ key: "BOOK0002", version: 1, data: { itemType: "book", title: "   " } }).title, "(untitled)");
+  assert.equal(simplifyItem({ key: "BOOK0003", version: 1, data: { itemType: "book" } }).title, "(untitled)");
+});

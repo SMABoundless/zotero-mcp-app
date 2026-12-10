@@ -120,7 +120,7 @@ The server can read and change your library, so over HTTP it is closed by defaul
 ## Checking your work
 
 ```bash
-npm test                          # 23 tests; none of them contacts Zotero
+npm test                          # 24 tests; none of them contacts Zotero
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 

@@ -174,7 +174,8 @@ export function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
     key:              raw.key,
     version:          raw.version,
     itemType:         d.itemType,
-    title:            d.title ?? (d.itemType === "note" ? noteSnippet(String(d.note ?? "")) : "(untitled)"),
+    // Zotero stores a missing title as an empty string, not as nothing
+    title:            d.title?.trim() || (d.itemType === "note" ? noteSnippet(String(d.note ?? "")) : "(untitled)"),
     creators,
     year,
     publicationTitle: d.publicationTitle ?? d.bookTitle ?? "",
