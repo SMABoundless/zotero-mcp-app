@@ -7,6 +7,7 @@ import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -310,6 +311,108 @@ export async function getItemTemplate(itemType: string): Promise<Record<string, 
   return await res.json() as Record<string, unknown>;
 }
 
+// ── Adding by identifier ──────────────────────────────────────────────────────
+
+// The fields each item type accepts, asked of Zotero once per type and kept
+const templateCache = new Map<string, string[]>();
+
+async function templateFields(itemType: string): Promise<string[] | null> {
+  const kept = templateCache.get(itemType);
+  if (kept) return kept;
+  try {
+    const fields = Object.keys(await getItemTemplate(itemType));
+    templateCache.set(itemType, fields);
+    return fields;
+  } catch {
+    return null;
+  }
+}
+
+/** A found record as the item Zotero will accept; a type Zotero does not know becomes a plain document. */
+async function asZoteroItem(found: FoundItem): Promise<{ item: Record<string, unknown>; left_out: string[] }> {
+  const fields = await templateFields(found.itemType);
+  if (fields) return fitToTemplate(found, fields);
+  const fallback = { ...found, itemType: "document" };
+  return fitToTemplate(fallback, (await templateFields("document")) ?? ["title", "creators", "abstractNote", "date", "url", "language", "extra"]);
+}
+
+const isbnKey = (value: string): string => value.replace(/[^0-9Xx]/g, "").toUpperCase();
+
+/** True when a library record is the same work as the one found: same DOI, same ISBN, or same title and year. */
+export function isSameWork(raw: ZoteroItemRaw, found: FoundItem): boolean {
+  const d = raw.data;
+  const doi = found.fields.DOI?.toLowerCase();
+  const extra = String(d.extra ?? "").toLowerCase();
+  if (doi && (String(d.DOI ?? "").toLowerCase().replace(/^https?:\/\/(dx\.)?doi\.org\//, "") === doi || extra.includes(`doi: ${doi}`))) return true;
+  const isbn = found.fields.ISBN ? isbnKey(found.fields.ISBN) : "";
+  if (isbn && String(d.ISBN ?? "").split(/[,;\s]+/).some(v => isbnKey(v) === isbn)) return true;
+  if (!found.fields.title || titleKey(String(d.title ?? "")) !== titleKey(found.fields.title)) return false;
+  const year = (s: string): string => s.match(/\b(1[5-9]\d{2}|20\d{2})\b/)?.[1] ?? "";
+  const [a, b] = [year(String(d.date ?? "")), year(found.fields.date ?? "")];
+  return !a || !b || a === b;
+}
+
+/** Items already in the library that are the same work, found by searching for its title. */
+async function findExisting(lib: LibrarySpec, found: FoundItem): Promise<SimpleItem[]> {
+  const title = found.fields.title;
+  if (!title) return [];
+  // Zotero searches titles for the words as typed, so a long title is cut at a word
+  const q = title.length > 80 ? title.slice(0, 80).replace(/\s+\S*$/, "") : title;
+  const { body } = await zoteroFetch(lib, "/items/top", { query: { q, qmode: "titleCreatorYear", itemType: "-attachment", limit: 25 } });
+  return (body as ZoteroItemRaw[]).filter(raw => isSameWork(raw, found)).map(simplifyItem);
+}
+
+const KIND_NAME: Record<Identifier["kind"], string> = { doi: "DOI", isbn: "ISBN", pmid: "PubMed ID" };
+
+export interface AddByIdentifierResult {
+  ok: boolean;
+  /** preview: found, not saved. created: saved. duplicate: already there, not saved. not_found and invalid: nothing to save. */
+  status: "preview" | "created" | "duplicate" | "not_found" | "invalid";
+  message: string;
+  identifier?: Identifier;
+  source?: string;
+  /** The record as it was, or would be, saved */
+  item?: SimpleItem;
+  /** Items already in the library that are the same work */
+  existing?: SimpleItem[];
+  /** Details found that this type of item has no field for */
+  left_out?: string[];
+}
+
+export async function addByIdentifier(
+  libInput: LibraryInput | undefined,
+  input: { identifier: string; collections?: string[]; tags?: string[]; preview?: boolean; allowDuplicate?: boolean },
+): Promise<AddByIdentifierResult> {
+  const id = identify(input.identifier);
+  if (!id) {
+    return { ok: false, status: "invalid", message: `“${input.identifier.trim().slice(0, 80)}” is not a DOI, an ISBN or a PubMed ID. Examples: 10.1038/nature12373, 9780262033848, PMID 23903748.` };
+  }
+  const found = await lookup(id);
+  if (!found) {
+    const where = id.kind === "doi" ? "the DOI system" : id.kind === "pmid" ? "PubMed" : "Open Library";
+    return { ok: false, status: "not_found", identifier: id, message: `No record for ${KIND_NAME[id.kind]} ${id.value} was found in ${where}. Check it for a typing mistake, or add the item by hand.` };
+  }
+  const lib = resolveLibrary(libInput);
+  const { item, left_out } = await asZoteroItem(found);
+  if (input.tags?.length) item.tags = [...new Set(input.tags.map(t => t.trim()).filter(Boolean))].map(tag => ({ tag }));
+  if (input.collections?.length) item.collections = input.collections;
+  const shown = simplifyItem({ key: "", version: 0, data: item as ZoteroItemRaw["data"] });
+  const existing = await findExisting(lib, found);
+  const base = { identifier: id, source: found.source, left_out };
+
+  if (existing.length > 0 && !input.allowDuplicate) {
+    return { ok: false, status: "duplicate", ...base, item: shown, existing, message: `This work is already in the library (item ${existing.map(e => e.key).join(", ")}), so it was not added again. Pass allowDuplicate to add it anyway.` };
+  }
+  if (input.preview) {
+    return { ok: true, status: "preview", ...base, item: shown, existing, message: `Found in ${found.source}. Nothing has been saved yet.` };
+  }
+  const result = await createItems(libInput, [item]);
+  const firstKey = Object.keys(result.successful)[0];
+  if (!firstKey) throw new Error(Object.values(result.failed)[0]?.message ?? "Zotero did not accept the item.");
+  const created = simplifyItem(result.successful[firstKey]);
+  return { ok: true, status: "created", ...base, item: created, existing, message: `Added “${created.title}” from ${found.source} (item ${created.key}).` };
+}
+
 // Fetch existing tags on an item so we can merge when patching (additive writes)
 async function fetchItemVersionAndTags(lib: LibrarySpec, itemKey: string): Promise<{ version: number; tags: string[] }> {
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
@@ -368,7 +471,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.2.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.3.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -395,7 +498,8 @@ export function createServer(): McpServer {
         "  zotero_search            — search items (optional collectionKey filter)",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_fulltext      — extracted PDF text for an attachment",
-        "  zotero_create_item       — add a new item (journalArticle, book, webpage, ...)",
+        "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
+        "  zotero_create_item       — add a new item by hand (journalArticle, book, webpage, ...)",
         "  zotero_add_note          — attach an HTML note to an item",
         "  zotero_add_tags          — tag an existing item",
       ].join("\n") }],
@@ -558,6 +662,36 @@ export function createServer(): McpServer {
           error: firstFail?.message ?? "Unknown failure",
           failed: result.failed,
         }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── add_by_identifier ────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_add_by_identifier",
+    "Add an item to the Zotero library from its DOI, ISBN or PubMed ID, with its details filled in automatically " +
+    "(title, authors, journal or publisher, date, volume, pages, abstract where available). " +
+    "Details come from the DOI system (Crossref, DataCite), PubMed and Open Library. " +
+    "Prefer this to zotero_create_item whenever the work has one of these identifiers. " +
+    "It will not add a work that is already in the library unless allowDuplicate is true; the reply then names the existing item. " +
+    "Set preview to true to see the record without saving it.",
+    {
+      identifier:     z.string().min(1).describe("A DOI (10.1038/nature12373, or a doi.org link), an ISBN (10 or 13 digits, hyphens allowed), or a PubMed ID (23903748, 'PMID: 23903748', or a PubMed link)"),
+      collections:    z.array(z.string()).optional().describe("Collection keys to file the item under"),
+      tags:           z.array(z.string()).optional(),
+      preview:        z.boolean().optional().default(false).describe("Look the work up and report what would be saved, without saving"),
+      allowDuplicate: z.boolean().optional().default(false).describe("Add the item even if the same work is already in the library"),
+      library:        LibrarySchema,
+    },
+    async ({ identifier, collections, tags, preview, allowDuplicate, library }) => {
+      try {
+        const result = await addByIdentifier(library, { identifier, collections, tags, preview, allowDuplicate });
+        // "Already there" is an answer, not a failure; a bad or unknown identifier is one
+        const failed = result.status === "invalid" || result.status === "not_found";
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], isError: failed };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }

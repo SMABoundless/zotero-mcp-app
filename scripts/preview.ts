@@ -63,6 +63,16 @@ const HOST = `
     }),
     zotero_add_tags: (a) => ({ ok: true, added: a.tags, allTags: ["methods", ...a.tags] }),
     zotero_add_note: () => ({ ok: true, key: "N2" }),
+    // 10.5555/missing is not found; an ISBN is "already in the library"; anything else is found
+    zotero_add_by_identifier: (a) => {
+      const id = String(a.identifier || "").trim();
+      if (!/^(10\\.|97[89]|pmid|\\d)/i.test(id)) return { ok: false, status: "invalid", message: "“" + id + "” is not a DOI, an ISBN or a PubMed ID. Examples: 10.1038/nature12373, 9780262033848, PMID 23903748." };
+      if (id.includes("missing")) return { ok: false, status: "not_found", message: "No record for DOI " + id + " was found in the DOI system. Check it for a typing mistake, or add the item by hand." };
+      const item = { ...DATA.items[0], key: a.preview ? "" : "NEW00002", title: "A made-up record found from its identifier", publicationTitle: "Journal of Imaginary Results" };
+      const existing = id.startsWith("97") && !a.allowDuplicate ? [DATA.items[1]] : [];
+      if (existing.length) return { ok: false, status: "duplicate", message: "Already in the library.", source: "Open Library", item, existing };
+      return { ok: true, status: a.preview ? "preview" : "created", message: "ok", source: "Crossref", item, existing: [] };
+    },
     zotero_create_item: (a) => ({ ok: true, key: "NEW00001", item: { ...DATA.items[0], key: "NEW00001", title: a.title } }),
   };
   window.addEventListener("message", (event) => {
