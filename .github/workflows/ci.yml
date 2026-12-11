@@ -28,7 +28,7 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      # Contrast, helper, server and access tests. None of them contacts Zotero,
+      # Contrast, helper, server, access and end-to-end tests. None contacts Zotero,
       # so no key is needed here.
       - run: npm test
       # Type-checks the view and the server, then builds both
