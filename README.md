@@ -124,6 +124,8 @@ npm test                          # 24 tests; none of them contacts Zotero
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
+On GitHub the same three commands run on every pull request, on Node 22 and 24, and Dependabot proposes dependency updates once a week.
+
 The preview page shows the view with a made-up library, so layout and colours can be checked in a browser without Claude or a Zotero account. Add `#dark` to its address for the dark theme. Nothing is saved.
 
 The app uses version 1 of the MCP SDK and of the MCP Apps kit. Version 2 of the kit needs version 2 of the SDK and zod 4, so `package.json` holds both at version 1 until the app is moved across.
