@@ -3,6 +3,7 @@ import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import type { NextFunction, Request, Response } from "express";
 import { accessSettings, isAllowed, presentedToken } from "./auth.js";
+import { describeFullTextConfig, fullTextConfig } from "./full-text.js";
 import {
   createServer,
   listCollections,
@@ -13,6 +14,13 @@ import {
   listLibraries,
   type LibraryInput,
 } from "./server.js";
+
+// A full-text setting that cannot be used is said once, on the error stream, and then ignored
+{
+  const fullText = fullTextConfig();
+  for (const warning of fullText.warnings) console.error(warning);
+  if (fullText.mode !== "libkey" || fullText.libraryId) console.error(describeFullTextConfig(fullText));
+}
 
 function setCors(res: Response): void {
   res.setHeader("Access-Control-Allow-Origin", "*");

@@ -235,3 +235,12 @@ select.input { width: auto; max-width: 100%; }
   font-size: 0.9375rem; line-height: 1.5; color: var(--oa-text); overflow-wrap: anywhere;
 }
 .bib-entry:last-child { margin-bottom: 0; }
+
+/* ── Export and full-text links ───────────────────────────────────────────── */
+.export-text {
+  margin: 10px 0 0; padding: 10px 12px; max-height: 260px; overflow: auto;
+  background: var(--oa-surface-muted, var(--oa-bg)); border: 1px solid var(--oa-border); border-radius: 6px;
+  font-family: var(--oa-font-mono, ui-monospace, monospace); font-size: 0.75rem; line-height: 1.5;
+  color: var(--oa-text); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.full-text { margin-top: 6px; }

@@ -13,7 +13,7 @@ import {
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.4.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.5.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -33,6 +33,7 @@ interface SimpleItem {
   collections: string[];
   parentItem?: string;
   numChildren: number;
+  full_text?: { url: string; via: string } | null;
 }
 
 interface Library {
@@ -75,6 +76,24 @@ const STYLES: Array<{ id: string; name: string }> = [
   { id: "vancouver", name: "Vancouver" },
   { id: "ieee", name: "IEEE" },
   { id: "nature", name: "Nature" },
+];
+interface ExportResult {
+  ok: boolean;
+  message?: string;
+  format: string;
+  count: number;
+  total: number;
+  filename: string;
+  mime_type: string;
+  content: string;
+}
+
+const EXPORT_FORMATS: Array<{ id: string; name: string }> = [
+  { id: "ris", name: "RIS (EndNote, Mendeley, RefWorks)" },
+  { id: "bibtex", name: "BibTeX" },
+  { id: "biblatex", name: "BibLaTeX" },
+  { id: "csljson", name: "CSL JSON" },
+  { id: "csv", name: "CSV (spreadsheet)" },
 ];
 // Zotero formats at most this many chosen items in one request
 const MAX_PICKED = 50;
@@ -262,6 +281,87 @@ function Bibliography({ library, itemKeys, collectionKey, style, onStyle, single
   );
 }
 
+// ── Export ───────────────────────────────────────────────────────────────────
+function ExportPanel({ library, itemKeys, collectionKey, label, format, onFormat }: {
+  library: string;
+  itemKeys?: string[];
+  collectionKey?: string;
+  /** Words for the file name */
+  label: string;
+  format: string;
+  onFormat: (format: string) => void;
+}) {
+  const [result, setResult] = useState<ExportResult | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState<"" | "saved" | "failed">("");
+  const selectId = useId();
+  const wanted = (itemKeys ?? []).join(",");
+
+  useEffect(() => {
+    let current = true;
+    setResult(null);
+    setError("");
+    setSaved("");
+    callTool<ExportResult>("zotero_export", { itemKeys: wanted ? wanted.split(",") : undefined, collectionKey: wanted ? undefined : collectionKey, format, label, library })
+      .then((r) => { if (current) { if (r.ok) setResult(r); else setError(r.message || "The items could not be exported."); } })
+      .catch((e) => { if (current) setError(`The items could not be exported. ${message(e)}`); });
+    return () => { current = false; };
+  }, [wanted, collectionKey, format, label, library]);
+
+  // The host saves the file: a view in a sandboxed frame may not
+  const download = async () => {
+    if (!result) return;
+    let ok = false;
+    try {
+      await connect();
+      const answer = await mcpApp.downloadFile({
+        contents: [{ type: "resource", resource: { uri: `file:///${result.filename}`, mimeType: result.mime_type, text: result.content } }],
+      });
+      ok = !answer.isError;
+    } catch {
+      ok = false;
+    }
+    setSaved(ok ? "saved" : "failed");
+  };
+
+  const lines = result ? result.content.trim().split("\n") : [];
+  return (
+    <div className="bib">
+      <div className="bib-controls">
+        <label htmlFor={selectId} className="section-label" style={{ margin: 0 }}>Format</label>
+        <select id={selectId} className="input" value={format} onChange={(e) => onFormat(e.target.value)}>
+          {EXPORT_FORMATS.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+        </select>
+      </div>
+
+      {error && <div className="error" role="alert" style={{ margin: "10px 0 0" }}>{error}</div>}
+      {!result && !error && <div className="loading" role="status"><span className="spinner" aria-hidden="true" /> Preparing the file…</div>}
+
+      {result && (
+        <>
+          {result.message && <div className="notice" role="status" style={{ margin: "10px 0 0" }}>{result.message}</div>}
+          <p className="meta" role="status" style={{ marginTop: 10 }}>
+            {result.count === 1 ? "1 item" : `${result.count.toLocaleString("en-US")} items`} · <code>{result.filename}</code>
+          </p>
+          <pre className="export-text" tabIndex={0} aria-label="The start of the file">
+            {lines.slice(0, 40).join("\n")}{lines.length > 40 ? `\n… ${(lines.length - 40).toLocaleString("en-US")} more lines` : ""}
+          </pre>
+          <div className="button-row" style={{ marginTop: 12 }}>
+            <button type="button" className="button" onClick={download}>Download file</button>
+            <CopyButton text={result.content} label="all of it" />
+          </div>
+          {saved === "saved" && <p className="meta" role="status" style={{ marginTop: 8 }}>The file was handed to Claude to save.</p>}
+          {saved === "failed" && (
+            <div className="notice" role="status" style={{ margin: "10px 0 0" }}>
+              The file could not be saved from here. Use “Copy all of it” and paste it into a file named <code>{result.filename}</code>.
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 // ── One item in the list ─────────────────────────────────────────────────────
 function ItemCard({ item, onOpen, picked, canPick, onPick }: {
   item: SimpleItem;
@@ -283,17 +383,22 @@ function ItemCard({ item, onOpen, picked, canPick, onPick }: {
       {item.abstractNote && (
         <p className="abstract is-clamped">{item.abstractNote.slice(0, 400)}</p>
       )}
+      {item.full_text && (
+        <div className="meta full-text"><a href={item.full_text.url}>Full text via {item.full_text.via}</a></div>
+      )}
       <Tags tags={item.tags} />
     </li>
   );
 }
 
 // ── One item in full ─────────────────────────────────────────────────────────
-function ItemDetailView({ detail, library, style, onStyle, onBack, onTagsUpdated, onNoteAdded }: {
+function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded }: {
   detail: ItemDetail;
   library: string;
   style: string;
   onStyle: (style: string) => void;
+  format: string;
+  onFormat: (format: string) => void;
   onBack: () => void;
   onTagsUpdated: (tags: string[]) => void;
   onNoteAdded: () => Promise<void>;
@@ -304,6 +409,7 @@ function ItemDetailView({ detail, library, style, onStyle, onBack, onTagsUpdated
   const [noteBusy, setNoteBusy] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [citing, setCiting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const it = detail.item;
   const doi = bareDoi(it.doi);
 
@@ -364,6 +470,12 @@ function ItemDetailView({ detail, library, style, onStyle, onBack, onTagsUpdated
               <dd>{isWebUrl(it.url) ? <a href={it.url}>{trimUrl(it.url)}</a> : it.url}</dd>
             </>
           )}
+          {it.full_text && (
+            <>
+              <dt>Full text</dt>
+              <dd><a href={it.full_text.url}>Look for it through {it.full_text.via}</a></dd>
+            </>
+          )}
           <dt>Item key</dt>
           <dd><code>{it.key}</code> <CopyButton text={it.key} /></dd>
         </dl>
@@ -380,6 +492,13 @@ function ItemDetailView({ detail, library, style, onStyle, onBack, onTagsUpdated
           {citing
             ? <Bibliography library={library} itemKeys={[it.key]} style={style} onStyle={onStyle} single />
             : <button type="button" className="button is-quiet" onClick={() => setCiting(true)}>Show citation</button>}
+        </section>
+
+        <section className="detail-section">
+          <h3 className="section-label">Export</h3>
+          {exporting
+            ? <ExportPanel library={library} itemKeys={[it.key]} label={it.title} format={format} onFormat={onFormat} />
+            : <button type="button" className="button is-quiet" onClick={() => setExporting(true)}>Export this item</button>}
         </section>
 
         <section className="detail-section">
@@ -685,7 +804,9 @@ function ZoteroApp() {
   const [colFilter, setColFilter] = useState("");
   const [style, setStyle] = useState("apa");
   const [picked, setPicked] = useState<Map<string, string>>(new Map()); // item key → title, kept across pages and searches
+  const [format, setFormat] = useState("ris");
   const [citing, setCiting] = useState<"" | "picked" | "collection">("");
+  const [panel, setPanel] = useState<"cite" | "export">("cite");
   const started = useRef(false);
   const latest = useRef(0); // the newest list request, so an older reply cannot overwrite it
 
@@ -976,6 +1097,8 @@ function ZoteroApp() {
               library={libraryId}
               style={style}
               onStyle={setStyle}
+              format={format}
+              onFormat={setFormat}
               onBack={() => setDetail(null)}
               onTagsUpdated={(tags) => {
                 setDetail((d) => (d ? { ...d, item: { ...d.item, tags } } : d));
@@ -990,15 +1113,26 @@ function ZoteroApp() {
               <button type="button" className="button is-plain back" onClick={() => setCiting("")}>← Back to the list</button>
               <div className="card">
                 <h2 className="detail-title">
-                  {citing === "collection" ? `Bibliography of “${collectionName}”` : `Bibliography of ${picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`}`}
+                  {panel === "cite" ? "Bibliography" : "Export"} of {citing === "collection" ? `“${collectionName}”` : picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`}
                 </h2>
-                <Bibliography
-                  library={libraryId}
-                  itemKeys={citing === "picked" ? [...picked.keys()] : undefined}
-                  collectionKey={citing === "collection" ? selectedCol ?? undefined : undefined}
-                  style={style}
-                  onStyle={setStyle}
-                />
+                {panel === "cite" ? (
+                  <Bibliography
+                    library={libraryId}
+                    itemKeys={citing === "picked" ? [...picked.keys()] : undefined}
+                    collectionKey={citing === "collection" ? selectedCol ?? undefined : undefined}
+                    style={style}
+                    onStyle={setStyle}
+                  />
+                ) : (
+                  <ExportPanel
+                    library={libraryId}
+                    itemKeys={citing === "picked" ? [...picked.keys()] : undefined}
+                    collectionKey={citing === "collection" ? selectedCol ?? undefined : undefined}
+                    label={citing === "collection" ? collectionName : picked.size === 1 ? [...picked.values()][0] : `${picked.size} items`}
+                    format={format}
+                    onFormat={setFormat}
+                  />
+                )}
               </div>
             </>
           )}
@@ -1011,16 +1145,22 @@ function ZoteroApp() {
                     {picked.size === 1 ? "1 item chosen" : `${picked.size} items chosen`}
                     {picked.size >= MAX_PICKED && ` (the most that can be cited at once)`}
                   </span>
-                  <button type="button" className="button" onClick={() => { setCiting("picked"); setNotice(""); }}>Create bibliography</button>
+                  <button type="button" className="button" onClick={() => { setPanel("cite"); setCiting("picked"); setNotice(""); }}>Create bibliography</button>
+                  <button type="button" className="button is-quiet" onClick={() => { setPanel("export"); setCiting("picked"); setNotice(""); }}>Export</button>
                   <button type="button" className="button is-plain" onClick={() => setPicked(new Map())}>Clear choices</button>
                 </>
               ) : (
                 <>
-                  <span>Tick items to cite them{selectedCol ? ", or" : "."}</span>
+                  <span>Tick items to cite or export them{selectedCol ? ", or use the whole collection:" : "."}</span>
                   {selectedCol && (
-                    <button type="button" className="button is-quiet" onClick={() => { setCiting("collection"); setNotice(""); }}>
-                      Cite this whole collection
-                    </button>
+                    <>
+                      <button type="button" className="button is-quiet" onClick={() => { setPanel("cite"); setCiting("collection"); setNotice(""); }}>
+                        Cite collection
+                      </button>
+                      <button type="button" className="button is-quiet" onClick={() => { setPanel("export"); setCiting("collection"); setNotice(""); }}>
+                        Export collection
+                      </button>
+                    </>
                   )}
                 </>
               )}
