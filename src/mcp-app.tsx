@@ -301,7 +301,130 @@ function ItemDetailView({ detail, library, onBack, onTagsUpdated, onNoteAdded }:
   );
 }
 
-// ── Adding an item ───────────────────────────────────────────────────────────
+// ── Adding an item from its DOI, ISBN or PubMed ID ───────────────────────────
+interface IdentifierResult {
+  ok: boolean;
+  status: "preview" | "created" | "duplicate" | "not_found" | "invalid";
+  message: string;
+  source?: string;
+  item?: SimpleItem;
+  existing?: SimpleItem[];
+  left_out?: string[];
+}
+
+/** Like callTool, but a "not found" or "not an identifier" answer is returned to be shown, not thrown. */
+async function callIdentifierTool(args: Record<string, unknown>): Promise<IdentifierResult> {
+  await connect();
+  const result = await mcpApp.callServerTool({ name: "zotero_add_by_identifier", arguments: args });
+  const block = result.content?.find((c: { type: string }) => c.type === "text") as { text: string } | undefined;
+  if (!block) throw new Error("The server returned nothing to show.");
+  let parsed: IdentifierResult & { error?: string };
+  try {
+    parsed = JSON.parse(block.text);
+  } catch {
+    throw new Error(block.text.slice(0, 300));
+  }
+  if (parsed.error) throw new Error(parsed.error);
+  return parsed;
+}
+
+function AddByIdentifier({ collectionKey, collectionName, library, onCreated, onOpenExisting }: {
+  collectionKey: string | null;
+  collectionName: string;
+  library: string;
+  onCreated: (item: SimpleItem) => void;
+  onOpenExisting: (key: string) => void;
+}) {
+  const [typed, setTyped] = useState("");
+  const [busy, setBusy] = useState<"" | "looking" | "saving">("");
+  const [found, setFound] = useState<IdentifierResult | null>(null);
+  const [error, setError] = useState("");
+
+  const run = async (save: boolean, allowDuplicate = false) => {
+    if (!typed.trim()) return;
+    setBusy(save ? "saving" : "looking");
+    setError("");
+    try {
+      const r = await callIdentifierTool({
+        identifier: typed.trim(),
+        preview: !save,
+        allowDuplicate,
+        collections: collectionKey ? [collectionKey] : undefined,
+        library,
+      });
+      if (r.status === "created" && r.item) {
+        onCreated(r.item);
+        return;
+      }
+      if (r.status === "invalid" || r.status === "not_found") {
+        setFound(null);
+        setError(r.message);
+      } else {
+        setFound(r);
+      }
+    } catch (e) {
+      setError(`${save ? "The item was not saved." : "The lookup did not work."} ${message(e)}`);
+    }
+    setBusy("");
+  };
+
+  const item = found?.item;
+  const existing = found?.existing ?? [];
+  const where = collectionKey ? `the collection “${collectionName}”` : "the library";
+  return (
+    <div className="card">
+      <h2 className="detail-title">Add by DOI, ISBN or PubMed ID</h2>
+      <p className="meta" style={{ marginBottom: 10 }}>The details are filled in for you.</p>
+      <form className="inline-form" onSubmit={(e) => { e.preventDefault(); void run(false); }}>
+        <label className="visually-hidden" htmlFor="identifier">DOI, ISBN or PubMed ID</label>
+        <input id="identifier" className="input" value={typed} autoComplete="off" spellCheck={false}
+          onChange={(e) => { setTyped(e.target.value); setFound(null); setError(""); }}
+          placeholder="For example 10.1038/nature12373, 9780262033848 or PMID 23903748" />
+        <button type="submit" className="button" disabled={busy !== "" || !typed.trim()}>
+          {busy === "looking" ? "Looking up…" : "Look up"}
+        </button>
+      </form>
+
+      {error && <div className="error" role="alert" style={{ marginTop: 12, marginBottom: 0 }}>{error}</div>}
+
+      {item && (
+        <div className="found" role="status">
+          <div className="type-label">{typeLabel(item.itemType)}{found?.source ? ` · found in ${found.source}` : ""}</div>
+          <div className="found-title">{item.title || "(untitled)"}</div>
+          <div className="meta">
+            {[creatorsLine(item.creators), item.year, item.publicationTitle].filter(Boolean).join(" · ")}
+          </div>
+          {item.abstractNote && <p className="abstract is-clamped">{item.abstractNote.slice(0, 400)}</p>}
+
+          {existing.length > 0 && (
+            <div className="notice" style={{ margin: "10px 0 0" }}>
+              This work is already in your library.{" "}
+              <button type="button" className="link-button" onClick={() => onOpenExisting(existing[0].key)}>Open it</button>
+            </div>
+          )}
+
+          <div className="button-row" style={{ marginTop: 12 }}>
+            {existing.length === 0 ? (
+              <button type="button" className="button" disabled={busy !== ""} onClick={() => run(true)}>
+                {busy === "saving" ? "Saving…" : `Save to ${where}`}
+              </button>
+            ) : (
+              <button type="button" className="button is-quiet" disabled={busy !== ""} onClick={() => run(true, true)}>
+                {busy === "saving" ? "Saving…" : "Add a second copy anyway"}
+              </button>
+            )}
+            <button type="button" className="button is-plain" disabled={busy !== ""}
+              onClick={() => { setFound(null); setTyped(""); }}>
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Adding an item by hand ───────────────────────────────────────────────────
 const ITEM_TYPES = [
   "journalArticle", "book", "bookSection", "conferencePaper", "preprint", "thesis", "report",
   "webpage", "blogPost", "magazineArticle", "newspaperArticle",
@@ -361,7 +484,7 @@ function AddItemForm({ collectionKey, collectionName, library, onCreated, onCanc
 
   return (
     <form className="card" onSubmit={submit} aria-labelledby="add-heading">
-      <h2 id="add-heading" className="detail-title">Add an item</h2>
+      <h2 id="add-heading" className="detail-title">Or enter the details by hand</h2>
       <p className="meta" style={{ marginBottom: 12 }}>
         It will be saved to {collectionKey ? `the collection “${collectionName}”` : "the library, outside any collection"}.
       </p>
@@ -673,6 +796,20 @@ function ZoteroApp() {
               The link could not be opened from here. Copy it instead: <code>{blockedLink}</code>{" "}
               <CopyButton text={blockedLink} />
             </div>
+          )}
+
+          {view === "add" && (
+            <AddByIdentifier
+              collectionKey={selectedCol}
+              collectionName={collectionName}
+              library={libraryId}
+              onOpenExisting={(key) => { setAdding(false); void loadItem(key); }}
+              onCreated={(item) => {
+                setAdding(false);
+                setNotice(`Added “${item.title}”.`);
+                void runSearch(libraryId, 0, selectedCol, query);
+              }}
+            />
           )}
 
           {view === "add" && (

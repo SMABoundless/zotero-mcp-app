@@ -20,15 +20,15 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its ten tools, says which only read, and registers the view", async () => {
+test("the server lists its eleven tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
-      "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_get_fulltext", "zotero_get_item",
+      "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_get_fulltext", "zotero_get_item",
       "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_open", "zotero_search",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
-    assert.deepEqual(writes, ["zotero_add_note", "zotero_add_tags", "zotero_create_item"]);
+    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item"]);
     for (const tool of tools) assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} never deletes`);
 
     const open = tools.find(t => t.name === "zotero_open")!;
@@ -146,5 +146,101 @@ test("input that does not fit a tool's fields is refused before Zotero is asked"
     const result = await client.callTool({ name: "zotero_search", arguments: { limit: 5000 } }).catch((e: unknown) => ({ isError: true, thrown: String(e) }));
     assert.equal(result.isError, true);
     assert.equal(calls.length, 0);
+  });
+});
+
+const TEMPLATE = { itemType: "journalArticle", title: "", creators: [], abstractNote: "", publicationTitle: "", volume: "", issue: "", pages: "", date: "", DOI: "", ISSN: "", url: "", language: "", journalAbbreviation: "", extra: "", tags: [], collections: [] };
+const CSL = {
+  source: "Crossref", type: "journal-article", title: "Nanometre-scale thermometry in a living cell", "container-title": "Nature",
+  volume: "500", page: "54-58", issued: { "date-parts": [[2013, 7, 31]] }, publisher: "Springer", DOI: "10.1038/nature12373",
+  author: [{ given: "G.", family: "Kucsko" }],
+};
+const lookupRoutes = (library: unknown[]): Route[] => [
+  { match: on("GET", "/10.1038/nature12373"), reply: CSL },
+  { match: on("GET", "/works/10.1038%2Fnature12373"), reply: { message: { abstract: "<jats:p>Cells are warm.</jats:p>" } } },
+  { match: on("GET", "/items/new"), reply: TEMPLATE },
+  { match: on("GET", "/users/111/items/top"), reply: library },
+  { match: on("POST", "/users/111/items"), reply: (call: Call) => ({ successful: { "0": record("NEW00009", (call.body as Record<string, unknown>[])[0]) }, failed: {}, unchanged: {} }) },
+];
+
+test("adding by DOI looks the work up, checks it is not already there, and saves it with its details", async () => {
+  await withServer(lookupRoutes([]), async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier: "https://doi.org/10.1038/nature12373", collections: ["COLL0001"], tags: ["new"] } });
+    assert.ok(!result.isError);
+    const data = jsonOf<{ status: string; source: string; item: { key: string; title: string; year: string }; left_out: string[] }>(result);
+    assert.deepEqual([data.status, data.source, data.item.key, data.item.year], ["created", "Crossref", "NEW00009", "2013"]);
+    assert.deepEqual(data.left_out, ["publisher"], "a journal article has no publisher field");
+    const lookedUp = calls.find(c => c.url.hostname === "doi.org")!;
+    assert.equal(lookedUp.headers.get("Accept"), "application/vnd.citationstyles.csl+json");
+    assert.equal(lookedUp.headers.get("Zotero-API-Key"), null, "the Zotero key is never sent to another service");
+    assert.equal(calls.find(c => c.url.pathname === "/users/111/items/top")!.url.searchParams.get("q"), "Nanometre-scale thermometry in a living cell");
+    assert.deepEqual(calls.find(c => c.method === "POST")!.body, [{
+      itemType: "journalArticle", title: "Nanometre-scale thermometry in a living cell", abstractNote: "Cells are warm.",
+      date: "2013-07-31", DOI: "10.1038/nature12373", volume: "500", pages: "54-58", publicationTitle: "Nature",
+      creators: [{ creatorType: "author", firstName: "G.", lastName: "Kucsko" }],
+      tags: [{ tag: "new" }], collections: ["COLL0001"],
+    }]);
+  });
+});
+
+test("a preview saves nothing", async () => {
+  await withServer(lookupRoutes([]), async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier: "10.1038/nature12373", preview: true } });
+    const data = jsonOf<{ status: string; item: { title: string; creators: string[] } }>(result);
+    assert.deepEqual([data.status, data.item.creators], ["preview", ["G. Kucsko"]]);
+    assert.equal(calls.some(c => c.method === "POST"), false);
+  });
+});
+
+test("a work already in the library is not added again unless asked", async () => {
+  const there = [record("OLD00001", { itemType: "journalArticle", title: "Nanometre-scale thermometry in a living cell", DOI: "10.1038/NATURE12373" })];
+  await withServer(lookupRoutes(there), async ({ client, calls }) => {
+    const first = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier: "10.1038/nature12373" } });
+    assert.ok(!first.isError, "already there is an answer, not a failure");
+    const data = jsonOf<{ status: string; existing: { key: string }[]; message: string }>(first);
+    assert.deepEqual([data.status, data.existing.map(e => e.key)], ["duplicate", ["OLD00001"]]);
+    assert.match(data.message, /already in the library \(item OLD00001\)/);
+    assert.equal(calls.some(c => c.method === "POST"), false);
+    const second = jsonOf<{ status: string }>(await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier: "10.1038/nature12373", allowDuplicate: true } }));
+    assert.equal(second.status, "created");
+  });
+});
+
+test("an identifier that is not one, or names nothing, is an error that says what to do", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/10.5555/nothing-here"), reply: "Not found", status: 404 },
+    { match: on("GET", "/api/ctxp/v1/pubmed/"), reply: [] },
+    { match: on("GET", "/api/books"), reply: {} },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const bad = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier: "kelp forests" } });
+    assert.equal(bad.isError, true);
+    assert.match(jsonOf<{ message: string }>(bad).message, /is not a DOI, an ISBN or a PubMed ID/);
+    assert.equal(calls.length, 0, "nothing is asked of any service");
+    for (const [identifier, where] of [["10.5555/nothing-here", "the DOI system"], ["99999999", "PubMed"], ["9780262033848", "Open Library"]]) {
+      const missing = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier } });
+      assert.equal(missing.isError, true);
+      const data = jsonOf<{ status: string; message: string }>(missing);
+      assert.equal(data.status, "not_found");
+      assert.ok(data.message.includes(where), data.message);
+    }
+    assert.equal(calls.some(c => c.url.hostname === "api.zotero.org"), false, "the library is not touched");
+  });
+});
+
+test("a lookup service that refuses or fails is reported as a failure, not as nothing found", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/api/ctxp/v1/pubmed/"), reply: "Not Acceptable", status: 406 },
+    { match: on("GET", "/10.1038/nature12373"), reply: "Bad gateway", status: 502 },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    for (const [identifier, said] of [["23903748", "PubMed answered 406"], ["10.1038/nature12373", "The DOI service answered 502"]]) {
+      const result = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier } });
+      assert.equal(result.isError, true);
+      const text = JSON.stringify(result.content);
+      assert.ok(text.includes(said), text);
+      assert.ok(!text.includes("not_found"), text);
+    }
+    assert.equal(calls.find(c => c.url.pathname === "/api/ctxp/v1/pubmed/")!.headers.get("Accept"), "*/*", "PubMed refuses a request for JSON by name");
   });
 });
