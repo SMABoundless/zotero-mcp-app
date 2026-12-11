@@ -214,3 +214,24 @@ select.input { width: auto; max-width: 100%; }
   margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--oa-border-subtle);
 }
 .page-info { font-size: 0.8125rem; color: var(--oa-text-secondary); font-variant-numeric: tabular-nums; }
+
+/* ── Citations ────────────────────────────────────────────────────────────── */
+.item-card { position: relative; }
+.item-card.is-picked { border-color: var(--oa-accent); }
+.item-card > .type-label, .item-card > .item-title { margin-right: 34px; }
+.pick { position: absolute; top: 6px; right: 6px; padding: 8px; line-height: 0; cursor: pointer; }
+.pick input { width: 18px; height: 18px; margin: 0; accent-color: var(--oa-accent); cursor: pointer; }
+.pick input:disabled { cursor: not-allowed; }
+.cite-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-bottom: 10px; font-size: 0.8125rem; color: var(--oa-text-secondary);
+}
+.bib-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.bib-citation { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 12px 0 0; }
+.bib-citation-text { font-size: 0.9375rem; color: var(--oa-text); }
+.bib-list { margin-top: 10px; }
+.bib-entry {
+  margin: 0 0 0.6em; padding-left: 1.5em; text-indent: -1.5em;
+  font-size: 0.9375rem; line-height: 1.5; color: var(--oa-text); overflow-wrap: anywhere;
+}
+.bib-entry:last-child { margin-bottom: 0; }

@@ -63,6 +63,28 @@ const HOST = `
     }),
     zotero_add_tags: (a) => ({ ok: true, added: a.tags, allTags: ["methods", ...a.tags] }),
     zotero_add_note: () => ({ ok: true, key: "N2" }),
+    // Made-up references; numbered styles get numbers, and the empty collection has more than 150 items
+    zotero_cite: (a) => {
+      const style = a.style || "apa";
+      if (a.collectionKey && !(a.itemKeys || []).length && DATA.items.filter((i) => i.collections.includes(a.collectionKey)).length === 0) {
+        return { ok: false, style, count: 0, bibliography: "", entries: [], message: "This collection has more than 150 items, and Zotero formats at most 150 in one bibliography. Choose the items you want instead." };
+      }
+      const chosen = (a.itemKeys || []).length ? DATA.items.filter((i) => a.itemKeys.includes(i.key)) : DATA.items.filter((i) => i.collections.includes(a.collectionKey));
+      const numbered = ["vancouver", "ieee", "nature", "american-medical-association"].includes(style);
+      const entries = chosen.map((i, n) => {
+        const who = (i.creators[0] || "Anonymous") + (i.creators.length > 1 ? " et al." : "");
+        const lead = numbered ? (n + 1) + ". " : "";
+        const tail = " [" + style + "]";
+        return {
+          text: lead + who + " (" + i.year + "). " + i.title + ". " + (i.publicationTitle || "Made-up Press") + "." + tail,
+          html: lead + who + " (" + i.year + "). " + i.title + ". <i>" + (i.publicationTitle || "Made-up Press") + "</i>." + tail,
+        };
+      });
+      return {
+        ok: true, style, count: entries.length, bibliography: entries.map((e) => e.text).join("\\n"), entries,
+        items: chosen.map((i, n) => ({ key: i.key, citation: numbered ? "[" + (n + 1) + "]" : "(" + (i.creators[0] || "Anonymous").split(" ").pop() + ", " + i.year + ")", reference: entries[n].text })),
+      };
+    },
     // 10.5555/missing is not found; an ISBN is "already in the library"; anything else is found
     zotero_add_by_identifier: (a) => {
       const id = String(a.identifier || "").trim();

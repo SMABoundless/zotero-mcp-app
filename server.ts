@@ -8,6 +8,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
+import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -414,6 +415,83 @@ export async function addByIdentifier(
 }
 
 // Fetch existing tags on an item so we can merge when patching (additive writes)
+// ── Citations and bibliographies ─────────────────────────────────────────────
+
+export interface CiteResult {
+  ok: boolean;
+  message?: string;
+  style: string;
+  /** How many references are in the bibliography */
+  count: number;
+  /** The whole bibliography in the style's own order, one reference per line */
+  bibliography: string;
+  /** The same references, each as plain text and as HTML holding only italics, bold, superscript and subscript */
+  entries: BibEntry[];
+  /** For chosen items: the in-text citation and the reference for each one, in the order asked for */
+  items?: { key: string; citation: string; reference: string }[];
+  /** Keys that were asked for and are not in the library */
+  not_found?: string[];
+}
+
+/** Zotero's refusals, said in a way that tells the reader what to do. */
+function citeFailure(e: unknown, style: string, collection: boolean): string {
+  const text = errMsg(e);
+  if (/Zotero API 413|more than 150 items/.test(text)) {
+    return `${collection ? "This collection has" : "There are"} more than ${MAX_COLLECTION_ITEMS} items, and Zotero formats at most ${MAX_COLLECTION_ITEMS} in one bibliography. Choose the items you want instead.`;
+  }
+  if (/Zotero API (500|400)/.test(text)) {
+    return `Zotero could not format this in the style “${style}”. Check the style ID against zotero.org/styles (for example ${COMMON_STYLES.slice(0, 3).map(s => s.id).join(", ")}).`;
+  }
+  return text;
+}
+
+/**
+ * Formatted references for chosen items, or for every top-level item of a
+ * collection. Zotero does the formatting; this only reads.
+ */
+export async function cite(
+  libInput: LibraryInput | undefined,
+  input: { itemKeys?: string[]; collectionKey?: string; style?: string; locale?: string },
+): Promise<CiteResult> {
+  const style = styleId(input.style);
+  const empty = { count: 0, bibliography: "", entries: [] };
+  if (!style) return { ok: false, style: String(input.style), ...empty, message: `“${String(input.style).slice(0, 80)}” is not a style ID. Style IDs look like ${COMMON_STYLES.slice(0, 3).map(s => s.id).join(", ")}; the full list is at zotero.org/styles.` };
+  const keys = [...new Set((input.itemKeys ?? []).map(k => k.trim()).filter(Boolean))];
+  if (keys.length === 0 && !input.collectionKey) return { ok: false, style, ...empty, message: "Give the keys of the items to cite, or the key of a collection." };
+  if (keys.length > MAX_KEYS) return { ok: false, style, ...empty, message: `At most ${MAX_KEYS} items can be cited at once; ${keys.length} were given.` };
+  const lib = resolveLibrary(libInput);
+  const shared = { style, locale: input.locale };
+  try {
+    if (keys.length === 0) {
+      const { body } = await zoteroFetch(lib, `/collections/${input.collectionKey}/items/top`, { query: { ...shared, format: "bib", itemType: "-attachment" } });
+      const entries = bibEntries(String(body));
+      return { ok: true, style, count: entries.length, bibliography: entries.map(e => e.text).join("\n"), entries,
+        ...(entries.length === 0 ? { message: "This collection has no items to cite." } : {}) };
+    }
+    const itemKey = keys.join(",");
+    // One request for the bibliography as a whole (sorted, and numbered where the style numbers), one for each item on its own
+    const [whole, each] = await Promise.all([
+      zoteroFetch(lib, "/items", { query: { ...shared, itemKey, format: "bib" } }),
+      zoteroFetch(lib, "/items", { query: { ...shared, itemKey, include: "citation,bib" } }),
+    ]);
+    const byKey = new Map((each.body as { key: string; citation?: string; bib?: string }[]).map(i => [i.key, i]));
+    const entries = bibEntries(String(whole.body));
+    const items = keys.filter(k => byKey.has(k)).map(k => {
+      const found = byKey.get(k)!;
+      return { key: k, citation: htmlToText(found.citation ?? ""), reference: bibEntries(found.bib ?? "")[0]?.text ?? "" };
+    });
+    const not_found = keys.filter(k => !byKey.has(k));
+    return {
+      ok: entries.length > 0, style, count: entries.length, bibliography: entries.map(e => e.text).join("\n"), entries, items,
+      ...(not_found.length > 0 ? { not_found, message: not_found.length === keys.length
+        ? "None of these items is in the library. Check the item keys."
+        : `Not in the library, and left out: ${not_found.join(", ")}.` } : {}),
+    };
+  } catch (e) {
+    return { ok: false, style, ...empty, message: citeFailure(e, style, keys.length === 0) };
+  }
+}
+
 async function fetchItemVersionAndTags(lib: LibrarySpec, itemKey: string): Promise<{ version: number; tags: string[] }> {
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
   const raw = body as ZoteroItemRaw;
@@ -444,7 +522,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 // Tools that only read. The others add to the library; none deletes or overwrites.
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
-  "zotero_get_template", "zotero_list_libraries",
+  "zotero_get_template", "zotero_list_libraries", "zotero_cite",
 ]);
 
 /** Registers a tool from its fields, and tells the host whether it reads or writes. */
@@ -471,7 +549,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.3.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.4.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -498,6 +576,7 @@ export function createServer(): McpServer {
         "  zotero_search            — search items (optional collectionKey filter)",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_fulltext      — extracted PDF text for an attachment",
+        "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
         "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
         "  zotero_create_item       — add a new item by hand (journalArticle, book, webpage, ...)",
         "  zotero_add_note          — attach an HTML note to an item",
@@ -766,6 +845,32 @@ export function createServer(): McpServer {
       try {
         const tmpl = await getItemTemplate(itemType);
         return { content: [{ type: "text" as const, text: JSON.stringify({ template: tmpl }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── cite ─────────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_cite",
+    "Formatted citations and a bibliography, made by Zotero in any citation style. Give itemKeys (up to 50) for chosen items, " +
+      "or collectionKey for every item in a collection (up to 150). Returns the bibliography in the style's own order as plain text " +
+      "(`bibliography`, one reference per line) and, for chosen items, each one's in-text citation and reference. " +
+      "Use this whenever the user wants references, a works-cited list or an in-text citation: do not format references yourself. " +
+      "Common style IDs: " + COMMON_STYLES.map(s => `${s.id} (${s.name})`).join(", ") + ". Any other ID from zotero.org/styles works too.",
+    {
+      itemKeys:      z.array(z.string()).max(50).optional().describe("Keys of the items to cite, up to 50"),
+      collectionKey: z.string().optional().describe("Instead of itemKeys: cite every top-level item in this collection (up to 150)"),
+      style:         z.string().optional().describe("Citation style ID. Default: apa"),
+      locale:        z.string().optional().describe("Language of the wording, e.g. en-US (default), en-GB, fr-FR, de-DE"),
+      library:       LibrarySchema,
+    },
+    async ({ itemKeys, collectionKey, style, locale, library }) => {
+      try {
+        const result = await cite(library, { itemKeys, collectionKey, style, locale });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }

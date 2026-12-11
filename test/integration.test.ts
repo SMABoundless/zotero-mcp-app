@@ -20,11 +20,11 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its eleven tools, says which only read, and registers the view", async () => {
+test("the server lists its twelve tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
-      "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_get_fulltext", "zotero_get_item",
+      "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_get_fulltext", "zotero_get_item",
       "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_open", "zotero_search",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
@@ -242,5 +242,79 @@ test("a lookup service that refuses or fails is reported as a failure, not as no
       assert.ok(!text.includes("not_found"), text);
     }
     assert.equal(calls.find(c => c.url.pathname === "/api/ctxp/v1/pubmed/")!.headers.get("Accept"), "*/*", "PubMed refuses a request for JSON by name");
+  });
+});
+
+const BIB = `<?xml version="1.0"?>
+<div class="csl-bib-body" style="line-height: 2;">
+  <div class="csl-entry">Able, A. (2001). First. <i>Journal</i>, <i>1</i>, 1&#x2013;2.</div>
+  <div class="csl-entry">Zed, Z. (2013). Second. <i onclick="x()">Nature</i>.</div>
+</div>`;
+const one = (entry: string) => `<div class="csl-bib-body"><div class="csl-entry">${entry}</div></div>`;
+const html = { "content-type": "text/html; charset=UTF-8" };
+const asked = (path: string, format: string | null) => (call: Call): boolean =>
+  on("GET", path)(call) && call.url.searchParams.get("format") === format;
+
+test("citing chosen items returns the bibliography in the style's order and each item's own citation", async () => {
+  const routes: Route[] = [
+    { match: asked("/users/111/items", "bib"), reply: BIB, headers: html },
+    { match: asked("/users/111/items", null), reply: [
+      { key: "ZZZZ0002", citation: "<span>(Zed, 2013)</span>", bib: one("Zed, Z. (2013). Second. <i>Nature</i>.") },
+      { key: "AAAA0001", citation: "<span>(Able, 2001)</span>", bib: one("Able, A. (2001). First. <i>Journal</i>, <i>1</i>, 1&#x2013;2.") },
+    ] },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_cite", arguments: { itemKeys: ["ZZZZ0002", "AAAA0001", "ZZZZ0002", "GONE0003"], style: "Chicago-Author-Date", locale: "en-GB" } });
+    assert.ok(!result.isError);
+    const data = jsonOf<{ style: string; count: number; bibliography: string; entries: { html: string }[]; items: { key: string; citation: string; reference: string }[]; not_found: string[]; message: string }>(result);
+    assert.equal(data.style, "chicago-author-date");
+    assert.equal(data.bibliography, "Able, A. (2001). First. Journal, 1, 1–2.\nZed, Z. (2013). Second. Nature.");
+    assert.deepEqual(data.entries.map(e => e.html), ["Able, A. (2001). First. <i>Journal</i>, <i>1</i>, 1–2.", "Zed, Z. (2013). Second. <i>Nature</i>."]);
+    assert.deepEqual(data.items, [
+      { key: "ZZZZ0002", citation: "(Zed, 2013)", reference: "Zed, Z. (2013). Second. Nature." },
+      { key: "AAAA0001", citation: "(Able, 2001)", reference: "Able, A. (2001). First. Journal, 1, 1–2." },
+    ]);
+    assert.deepEqual(data.not_found, ["GONE0003"]);
+    assert.match(data.message, /GONE0003/);
+    assert.equal(calls.length, 2);
+    for (const call of calls) {
+      assert.equal(call.method, "GET", "citing only reads");
+      assert.equal(call.url.searchParams.get("itemKey"), "ZZZZ0002,AAAA0001,GONE0003");
+      assert.equal(call.url.searchParams.get("style"), "chicago-author-date");
+      assert.equal(call.url.searchParams.get("locale"), "en-GB");
+    }
+    assert.equal(calls.find(c => !c.url.searchParams.get("format"))!.url.searchParams.get("include"), "citation,bib");
+  });
+});
+
+test("a whole collection can be cited, in APA unless another style is asked for", async () => {
+  await withServer([{ match: asked("/users/111/collections/COLL0001/items/top", "bib"), reply: BIB, headers: html }], async ({ client, calls }) => {
+    const data = jsonOf<{ ok: boolean; style: string; count: number; items?: unknown }>(await client.callTool({ name: "zotero_cite", arguments: { collectionKey: "COLL0001" } }));
+    assert.deepEqual([data.ok, data.style, data.count, data.items], [true, "apa", 2, undefined]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url.searchParams.get("itemType"), "-attachment");
+  });
+});
+
+test("what cannot be cited is an error that says what to do", async () => {
+  const routes: Route[] = [
+    { match: asked("/users/111/collections/BIG00001/items/top", "bib"), reply: "Cannot generate bibliography with more than 150 items", status: 413, headers: html },
+    { match: (call: Call) => call.url.searchParams.get("style") === "no-such-style", reply: "An error occurred", status: 500, headers: html },
+    { match: asked("/users/111/items", "bib"), reply: "", headers: html },
+    { match: asked("/users/111/items", null), reply: [] },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const said = async (args: Record<string, unknown>) => {
+      const result = await client.callTool({ name: "zotero_cite", arguments: args });
+      assert.equal(result.isError, true, JSON.stringify(args));
+      return jsonOf<{ message: string }>(result).message;
+    };
+    assert.match(await said({ collectionKey: "BIG00001" }), /more than 150 items.*Choose the items you want instead/);
+    assert.match(await said({ itemKeys: ["AAAA0001"], style: "no-such-style" }), /could not format this in the style “no-such-style”.*zotero\.org\/styles/);
+    assert.match(await said({ itemKeys: ["GONE0003"] }), /None of these items is in the library/);
+    const before = calls.length;
+    assert.match(await said({}), /Give the keys of the items to cite, or the key of a collection/);
+    assert.match(await said({ itemKeys: ["AAAA0001"], style: "apa&format=json" }), /is not a style ID/);
+    assert.equal(calls.length, before, "nothing is asked of Zotero for a request that cannot be right");
   });
 });

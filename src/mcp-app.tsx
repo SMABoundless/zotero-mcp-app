@@ -5,7 +5,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { copyText } from "./copy";
+import { copyRich, copyText } from "./copy";
 import {
   ancestorKeys, bareDoi, buildTree, collectionPath, creatorsLine, filterCollections, isWebUrl, noteToHtml, parseCreators, parseTags,
   rangeText, trimUrl, typeLabel, type Collection, type CollectionNode,
@@ -13,7 +13,7 @@ import {
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.2.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.4.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -52,6 +52,32 @@ interface ItemDetail {
   notes: Array<{ key: string; snippet: string; text?: string; tags: string[] }>;
   attachments: Array<{ key: string; title: string; url: string; tags: string[] }>;
 }
+
+interface CiteResult {
+  ok: boolean;
+  message?: string;
+  style: string;
+  count: number;
+  bibliography: string;
+  entries: Array<{ html: string; text: string }>;
+  items?: Array<{ key: string; citation: string; reference: string }>;
+  not_found?: string[];
+}
+
+// The styles offered here; the tool itself takes any style from zotero.org/styles
+const STYLES: Array<{ id: string; name: string }> = [
+  { id: "apa", name: "APA 7th" },
+  { id: "chicago-author-date", name: "Chicago (author-date)" },
+  { id: "chicago-notes-bibliography", name: "Chicago (notes)" },
+  { id: "modern-language-association", name: "MLA" },
+  { id: "harvard-cite-them-right", name: "Harvard (Cite Them Right)" },
+  { id: "american-medical-association", name: "AMA" },
+  { id: "vancouver", name: "Vancouver" },
+  { id: "ieee", name: "IEEE" },
+  { id: "nature", name: "Nature" },
+];
+// Zotero formats at most this many chosen items in one request
+const MAX_PICKED = 50;
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -153,11 +179,104 @@ function CollectionTree({ nodes, selected, open, onToggle, onSelect, depth = 0 }
   );
 }
 
+// ── Citations and a bibliography ─────────────────────────────────────────────
+function Bibliography({ library, itemKeys, collectionKey, style, onStyle, single }: {
+  library: string;
+  itemKeys?: string[];
+  collectionKey?: string;
+  style: string;
+  onStyle: (style: string) => void;
+  /** One item: its in-text citation is shown too */
+  single?: boolean;
+}) {
+  const [result, setResult] = useState<CiteResult | null>(null);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState<"" | "rich" | "plain" | "failed">("");
+  const listRef = useRef<HTMLDivElement>(null);
+  const selectId = useId();
+  const wanted = (itemKeys ?? []).join(",");
+
+  useEffect(() => {
+    let current = true;
+    setResult(null);
+    setError("");
+    callTool<CiteResult>("zotero_cite", { itemKeys: wanted ? wanted.split(",") : undefined, collectionKey: wanted ? undefined : collectionKey, style, library })
+      .then((r) => { if (current) { if (r.ok) setResult(r); else setError(r.message || "The references could not be formatted."); } })
+      .catch((e) => { if (current) setError(`The references could not be formatted. ${message(e)}`); });
+    return () => { current = false; };
+  }, [wanted, collectionKey, style, library]);
+
+  const copy = async (rich: boolean) => {
+    if (!result) return;
+    const ok = rich ? await copyRich(listRef.current, result.bibliography) : await copyText(result.bibliography);
+    setCopied(ok ? (rich ? "rich" : "plain") : "failed");
+    setTimeout(() => setCopied(""), 2000);
+  };
+
+  const citation = single ? result?.items?.[0]?.citation : "";
+  return (
+    <div className="bib">
+      <div className="bib-controls">
+        <label htmlFor={selectId} className="section-label" style={{ margin: 0 }}>Style</label>
+        <select id={selectId} className="input" value={style} onChange={(e) => onStyle(e.target.value)}>
+          {STYLES.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+      </div>
+
+      {error && <div className="error" role="alert" style={{ margin: "10px 0 0" }}>{error}</div>}
+      {!result && !error && <div className="loading" role="status"><span className="spinner" aria-hidden="true" /> Formatting…</div>}
+
+      {result && (
+        <>
+          {result.message && <div className="notice" role="status" style={{ margin: "10px 0 0" }}>{result.message}</div>}
+          {citation && (
+            <p className="bib-citation">
+              <span className="section-label" style={{ margin: 0 }}>In the text</span>
+              <span className="bib-citation-text">{citation}</span>
+              <CopyButton text={citation} />
+            </p>
+          )}
+          {!single && (
+            <p className="meta" role="status" style={{ marginTop: 10 }}>
+              {result.count === 1 ? "1 reference" : `${result.count.toLocaleString("en-US")} references`}
+            </p>
+          )}
+          <div className="bib-list" ref={listRef}>
+            {result.entries.map((entry, i) => (
+              // The server keeps only italics, bold, superscript and subscript in this HTML
+              <p key={i} className="bib-entry" dangerouslySetInnerHTML={{ __html: entry.html }} />
+            ))}
+          </div>
+          <div className="button-row" style={{ marginTop: 12 }}>
+            <button type="button" className="button" onClick={() => copy(true)} aria-live="polite">
+              {copied === "rich" ? "Copied" : copied === "failed" ? "Copy failed" : single ? "Copy reference" : "Copy bibliography"}
+            </button>
+            <button type="button" className="button is-quiet" onClick={() => copy(false)} aria-live="polite">
+              {copied === "plain" ? "Copied" : "Copy as plain text"}
+            </button>
+          </div>
+          <p className="meta" style={{ marginTop: 8 }}>“Copy {single ? "reference" : "bibliography"}” keeps the italics when you paste into a document.</p>
+        </>
+      )}
+    </div>
+  );
+}
+
 // ── One item in the list ─────────────────────────────────────────────────────
-function ItemCard({ item, onOpen }: { item: SimpleItem; onOpen: () => void }) {
+function ItemCard({ item, onOpen, picked, canPick, onPick }: {
+  item: SimpleItem;
+  onOpen: () => void;
+  picked: boolean;
+  canPick: boolean;
+  onPick: (on: boolean) => void;
+}) {
   const meta = [creatorsLine(item.creators), item.year, item.publicationTitle].filter(Boolean).join(" · ");
   return (
-    <li className="card item-card">
+    <li className={`card item-card${picked ? " is-picked" : ""}`}>
+      <label className="pick">
+        <input type="checkbox" checked={picked} disabled={!picked && !canPick} onChange={(e) => onPick(e.target.checked)} />
+        <span className="visually-hidden">Choose “{item.title || "(untitled)"}” for a bibliography</span>
+      </label>
       <div className="type-label">{typeLabel(item.itemType)}</div>
       <button type="button" className="item-title" onClick={onOpen}>{item.title || "(untitled)"}</button>
       {meta && <div className="meta">{meta}</div>}
@@ -170,9 +289,11 @@ function ItemCard({ item, onOpen }: { item: SimpleItem; onOpen: () => void }) {
 }
 
 // ── One item in full ─────────────────────────────────────────────────────────
-function ItemDetailView({ detail, library, onBack, onTagsUpdated, onNoteAdded }: {
+function ItemDetailView({ detail, library, style, onStyle, onBack, onTagsUpdated, onNoteAdded }: {
   detail: ItemDetail;
   library: string;
+  style: string;
+  onStyle: (style: string) => void;
   onBack: () => void;
   onTagsUpdated: (tags: string[]) => void;
   onNoteAdded: () => Promise<void>;
@@ -182,6 +303,7 @@ function ItemDetailView({ detail, library, onBack, onTagsUpdated, onNoteAdded }:
   const [note, setNote] = useState("");
   const [noteBusy, setNoteBusy] = useState(false);
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [citing, setCiting] = useState(false);
   const it = detail.item;
   const doi = bareDoi(it.doi);
 
@@ -252,6 +374,13 @@ function ItemDetailView({ detail, library, onBack, onTagsUpdated, onNoteAdded }:
             <p className="detail-text">{it.abstractNote}</p>
           </section>
         )}
+
+        <section className="detail-section">
+          <h3 className="section-label">Cite</h3>
+          {citing
+            ? <Bibliography library={library} itemKeys={[it.key]} style={style} onStyle={onStyle} single />
+            : <button type="button" className="button is-quiet" onClick={() => setCiting(true)}>Show citation</button>}
+        </section>
 
         <section className="detail-section">
           <h3 className="section-label">Tags</h3>
@@ -554,6 +683,9 @@ function ZoteroApp() {
   const [sidebarShut, setSidebarShut] = useState(true); // only matters on a narrow view
   const [openBranches, setOpenBranches] = useState<Set<string>>(new Set());
   const [colFilter, setColFilter] = useState("");
+  const [style, setStyle] = useState("apa");
+  const [picked, setPicked] = useState<Map<string, string>>(new Map()); // item key → title, kept across pages and searches
+  const [citing, setCiting] = useState<"" | "picked" | "collection">("");
   const started = useRef(false);
   const latest = useRef(0); // the newest list request, so an older reply cannot overwrite it
 
@@ -649,6 +781,7 @@ function ZoteroApp() {
     setColFilter("");
     setDetail(null);
     setAdding(false);
+    setCiting("");
     setNotice("");
     setSidebarShut(true);
     void runSearch(libraryId, 0, key, query);
@@ -658,6 +791,7 @@ function ZoteroApp() {
     event.preventDefault();
     setDetail(null);
     setAdding(false);
+    setCiting("");
     setNotice("");
     void runSearch(libraryId, 0, selectedCol, typed.trim());
   };
@@ -694,7 +828,16 @@ function ZoteroApp() {
     }
   };
 
-  const view = detail ? "detail" : adding ? "add" : "list";
+  const pick = (item: SimpleItem, on: boolean) => {
+    setPicked((prev) => {
+      const next = new Map(prev);
+      if (on) next.set(item.key, item.title);
+      else next.delete(item.key);
+      return next;
+    });
+  };
+
+  const view = detail ? "detail" : adding ? "add" : citing ? "cite" : "list";
   const shown = rangeText(start, items.length, total);
 
   return (
@@ -831,6 +974,8 @@ function ZoteroApp() {
               key={detail.item.key}
               detail={detail}
               library={libraryId}
+              style={style}
+              onStyle={setStyle}
               onBack={() => setDetail(null)}
               onTagsUpdated={(tags) => {
                 setDetail((d) => (d ? { ...d, item: { ...d.item, tags } } : d));
@@ -838,6 +983,48 @@ function ZoteroApp() {
               }}
               onNoteAdded={() => loadItem(detail.item.key)}
             />
+          )}
+
+          {view === "cite" && (
+            <>
+              <button type="button" className="button is-plain back" onClick={() => setCiting("")}>← Back to the list</button>
+              <div className="card">
+                <h2 className="detail-title">
+                  {citing === "collection" ? `Bibliography of “${collectionName}”` : `Bibliography of ${picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`}`}
+                </h2>
+                <Bibliography
+                  library={libraryId}
+                  itemKeys={citing === "picked" ? [...picked.keys()] : undefined}
+                  collectionKey={citing === "collection" ? selectedCol ?? undefined : undefined}
+                  style={style}
+                  onStyle={setStyle}
+                />
+              </div>
+            </>
+          )}
+
+          {view === "list" && ready && (items.length > 0 || picked.size > 0) && (
+            <div className="cite-bar">
+              {picked.size > 0 ? (
+                <>
+                  <span role="status">
+                    {picked.size === 1 ? "1 item chosen" : `${picked.size} items chosen`}
+                    {picked.size >= MAX_PICKED && ` (the most that can be cited at once)`}
+                  </span>
+                  <button type="button" className="button" onClick={() => { setCiting("picked"); setNotice(""); }}>Create bibliography</button>
+                  <button type="button" className="button is-plain" onClick={() => setPicked(new Map())}>Clear choices</button>
+                </>
+              ) : (
+                <>
+                  <span>Tick items to cite them{selectedCol ? ", or" : "."}</span>
+                  {selectedCol && (
+                    <button type="button" className="button is-quiet" onClick={() => { setCiting("collection"); setNotice(""); }}>
+                      Cite this whole collection
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           )}
 
           {view === "list" && (
@@ -849,7 +1036,10 @@ function ZoteroApp() {
                 </div>
               )}
               <ul className={`item-list${loading ? " is-busy" : ""}`} aria-busy={loading}>
-                {items.map((it) => <ItemCard key={it.key} item={it} onOpen={() => loadItem(it.key)} />)}
+                {items.map((it) => (
+                  <ItemCard key={it.key} item={it} onOpen={() => loadItem(it.key)}
+                    picked={picked.has(it.key)} canPick={picked.size < MAX_PICKED} onPick={(on) => pick(it, on)} />
+                ))}
               </ul>
               {total > PAGE_SIZE && (
                 <nav className="pagination" aria-label="Pages">
