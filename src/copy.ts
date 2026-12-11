@@ -48,6 +48,29 @@ function selectAndCopy(text: string): boolean {
   }
 }
 
+/**
+ * Copies what an element shows, keeping its italics and bold, so that a
+ * bibliography pasted into a word processor is still formatted. Falls back to
+ * the plain text when the selection cannot be copied.
+ */
+export async function copyRich(element: HTMLElement | null, plain: string): Promise<boolean> {
+  if (element) {
+    const selection = window.getSelection();
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      if (document.execCommand("copy")) return true;
+    } catch {
+      // fall through to plain text
+    } finally {
+      selection?.removeAllRanges();
+    }
+  }
+  return copyText(plain);
+}
+
 function browserEnv(): CopyEnv {
   const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
   return {

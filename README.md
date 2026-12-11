@@ -12,6 +12,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_list_libraries` — list configured personal + group libraries
 
 **Write** (requires an API key with write permission)
+- `zotero_cite` — formatted citations and a bibliography in any citation style (APA, Chicago, MLA, Vancouver, …), for chosen items or a whole collection; Zotero does the formatting
 - `zotero_add_by_identifier` — add an item from its DOI, ISBN or PubMed ID; the details are looked up (DOI system and Crossref, PubMed, Open Library) and the item is not added twice
 - `zotero_create_item` — add any item type (journalArticle, book, thesis, …)
 - `zotero_add_note` — attach an HTML note to an existing item
@@ -102,6 +103,11 @@ The server can read and change your library, so over HTTP it is closed by defaul
 > "Open my Zotero library and show me the 'Dissertation — Lit Review' collection."
 > "Using the collection key `ABCD1234`, pull every item and group them by methodology."
 
+**Cite your sources**
+> "Give me an APA reference list for the items in my 'Thesis' collection."
+> "How do I cite item `ABCD1234` in Chicago style?"
+> Claude calls `zotero_cite`. In the view, tick items and choose "Create bibliography", or open an item and choose "Show citation".
+
 **Add a new source**
 > "Add 10.1038/nature12373 to Zotero." (or an ISBN, or a PubMed ID)
 > Claude calls `zotero_add_by_identifier`, which looks up the details and saves the item unless it is already there.
@@ -124,7 +130,7 @@ The server can read and change your library, so over HTTP it is closed by defaul
 ## Checking your work
 
 ```bash
-npm test                          # 47 tests; none of them contacts Zotero or a lookup service
+npm test                          # 55 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -141,6 +147,7 @@ zotero-mcp-app/
 ├── server.ts            # Zotero API client + MCP tool definitions
 ├── main.ts              # HTTP and stdio start-up
 ├── auth.ts              # who may reach the HTTP server
+├── cite.ts              # takes apart the formatted references Zotero returns
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
 ├── mcp-app.html         # view entry (bundled by Vite into one file)
 ├── src/mcp-app.tsx      # the view (React)
