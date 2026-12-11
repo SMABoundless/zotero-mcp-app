@@ -7,13 +7,14 @@ import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type Mouse
 import { createRoot } from "react-dom/client";
 import { copyRich, copyText } from "./copy";
 import {
-  ancestorKeys, bareDoi, buildTree, collectionPath, creatorsLine, filterCollections, isWebUrl, noteToHtml, parseCreators, parseTags,
-  rangeText, trimUrl, typeLabel, type Collection, type CollectionNode,
+  ancestorKeys, bareDoi, buildTree, collectionPath, creatorsLine, filterCollections, filterSummary, isFiltered, isWebUrl, NO_FILTERS,
+  noteToHtml, parseCreators, parseTags, rangeText, searchArgs, SORTS, toggleTag, trimUrl, TYPE_FILTERS, typeLabel,
+  type Collection, type CollectionNode, type ListFilters,
 } from "./lib";
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.5.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.6.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -134,11 +135,102 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
   );
 }
 
-function Tags({ tags }: { tags: string[] }) {
+/** An item's tags. With `onPick`, each is a button that narrows the list to that tag. */
+function Tags({ tags, onPick, chosen = [] }: { tags: string[]; onPick?: (tag: string) => void; chosen?: string[] }) {
   if (tags.length === 0) return null;
   return (
     <div className="tags">
-      {tags.map((t) => <span key={t} className="tag">{t}</span>)}
+      {tags.map((t) => onPick ? (
+        <button key={t} type="button" className={`tag is-button${chosen.includes(t) ? " is-chosen" : ""}`}
+          aria-pressed={chosen.includes(t)} title={chosen.includes(t) ? "Stop filtering by this tag" : "Show only items with this tag"}
+          onClick={() => onPick(t)}>
+          {t}
+        </button>
+      ) : <span key={t} className="tag">{t}</span>)}
+    </div>
+  );
+}
+
+// ── The tag browser ──────────────────────────────────────────────────────────
+interface TagCount { tag: string; numItems: number; automatic: boolean }
+
+function TagBrowser({ library, collectionKey, chosen, onToggle }: {
+  library: string;
+  collectionKey: string | null;
+  chosen: string[];
+  onToggle: (tag: string) => void;
+}) {
+  const [typed, setTyped] = useState("");
+  const [q, setQ] = useState(""); // what the list is showing, a moment behind the typing
+  const [tags, setTags] = useState<TagCount[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const latest = useRef(0);
+  const narrowedBy = chosen.join("\n");
+
+  useEffect(() => {
+    const timer = setTimeout(() => setQ(typed.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [typed]);
+
+  const load = async (startAt: number) => {
+    const request = ++latest.current;
+    setBusy(true);
+    setError("");
+    try {
+      const r = await callTool<{ tags: TagCount[]; hasMore: boolean }>("zotero_list_tags", {
+        collectionKey: collectionKey || undefined, query: q || undefined, withTags: chosen.length > 0 ? chosen : undefined,
+        limit: 60, start: startAt, library,
+      });
+      if (request !== latest.current) return;
+      setTags((prev) => (startAt === 0 ? r.tags : [...prev, ...r.tags.filter((t) => !prev.some((p) => p.tag === t.tag))]));
+      setHasMore(r.hasMore);
+    } catch (e) {
+      if (request !== latest.current) return;
+      setError(`The tags could not be loaded. ${message(e)}`);
+    }
+    setBusy(false);
+  };
+
+  useEffect(() => {
+    void load(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [library, collectionKey, q, narrowedBy]);
+
+  return (
+    <div className="card tag-browser" id="tag-browser">
+      <div className="tag-browser-head">
+        <label className="visually-hidden" htmlFor="tag-filter">Find a tag</label>
+        <input id="tag-filter" className="input" type="search" value={typed} autoComplete="off"
+          onChange={(e) => setTyped(e.target.value)} placeholder={`Find a tag in ${collectionKey ? "this collection" : "the library"}`} />
+        <span className="meta" role="status">
+          {busy ? "Loading…" : tags.length === 0 ? "" : chosen.length > 0 ? "Other tags on the items shown" : "Most used first"}
+        </span>
+      </div>
+      {error && <div className="error" role="alert" style={{ margin: "10px 0 0" }}>{error}</div>}
+      {!busy && !error && tags.length === 0 && (
+        <p className="meta" style={{ marginTop: 10 }}>{q ? `No tag here contains “${q}”.` : "The items here have no tags."}</p>
+      )}
+      {tags.length > 0 && (
+        <ul className="tag-list" aria-label="Tags">
+          {tags.map((t) => (
+            <li key={t.tag}>
+              <button type="button" className={`tag is-button${chosen.includes(t.tag) ? " is-chosen" : ""}`} aria-pressed={chosen.includes(t.tag)}
+                onClick={() => onToggle(t.tag)}>
+                {t.tag}
+                {/* Zotero's counts are for the whole library or collection, so they are left out once the list is narrowed */}
+                {chosen.length === 0 && <> <span className="tag-count" aria-label={`${t.numItems} items`}>{t.numItems.toLocaleString("en-US")}</span></>}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {hasMore && (
+        <button type="button" className="button is-plain" style={{ marginTop: 10 }} disabled={busy} onClick={() => load(tags.length)}>
+          Show more tags
+        </button>
+      )}
     </div>
   );
 }
@@ -363,9 +455,11 @@ function ExportPanel({ library, itemKeys, collectionKey, label, format, onFormat
 }
 
 // ── One item in the list ─────────────────────────────────────────────────────
-function ItemCard({ item, onOpen, picked, canPick, onPick }: {
+function ItemCard({ item, onOpen, picked, canPick, onPick, chosenTags, onTag }: {
   item: SimpleItem;
   onOpen: () => void;
+  chosenTags: string[];
+  onTag: (tag: string) => void;
   picked: boolean;
   canPick: boolean;
   onPick: (on: boolean) => void;
@@ -386,14 +480,15 @@ function ItemCard({ item, onOpen, picked, canPick, onPick }: {
       {item.full_text && (
         <div className="meta full-text"><a href={item.full_text.url}>Full text via {item.full_text.via}</a></div>
       )}
-      <Tags tags={item.tags} />
+      <Tags tags={item.tags} onPick={onTag} chosen={chosenTags} />
     </li>
   );
 }
 
 // ── One item in full ─────────────────────────────────────────────────────────
-function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded }: {
+function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded, onTag }: {
   detail: ItemDetail;
+  onTag: (tag: string) => void;
   library: string;
   style: string;
   onStyle: (style: string) => void;
@@ -503,7 +598,7 @@ function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onB
 
         <section className="detail-section">
           <h3 className="section-label">Tags</h3>
-          {it.tags.length === 0 ? <p className="meta">No tags yet.</p> : <Tags tags={it.tags} />}
+          {it.tags.length === 0 ? <p className="meta">No tags yet.</p> : <Tags tags={it.tags} onPick={onTag} />}
           <form className="inline-form" onSubmit={addTag} style={{ marginTop: 8 }}>
             <label className="visually-hidden" htmlFor="new-tag">Add tags, separated by commas</label>
             <input id="new-tag" className="input" value={newTag} onChange={(e) => setNewTag(e.target.value)}
@@ -805,12 +900,15 @@ function ZoteroApp() {
   const [style, setStyle] = useState("apa");
   const [picked, setPicked] = useState<Map<string, string>>(new Map()); // item key → title, kept across pages and searches
   const [format, setFormat] = useState("ris");
+  const [filters, setFilters] = useState<ListFilters>(NO_FILTERS);
+  const filtersNow = useRef<ListFilters>(NO_FILTERS); // the filters a search uses, without waiting for a redraw
+  const [tagsOpen, setTagsOpen] = useState(false);
   const [citing, setCiting] = useState<"" | "picked" | "collection">("");
   const [panel, setPanel] = useState<"cite" | "export">("cite");
   const started = useRef(false);
   const latest = useRef(0); // the newest list request, so an older reply cannot overwrite it
 
-  const runSearch = async (lib: string, startOffset: number, colKey: string | null, q: string) => {
+  const runSearch = async (lib: string, startOffset: number, colKey: string | null, q: string, using: ListFilters = filtersNow.current) => {
     const request = ++latest.current;
     setLoading(true);
     setError("");
@@ -818,6 +916,7 @@ function ZoteroApp() {
       const r = await callTool<SearchResult>("zotero_search", {
         query: q || undefined,
         collectionKey: colKey || undefined,
+        ...searchArgs(using),
         limit: PAGE_SIZE,
         start: startOffset,
         library: lib,
@@ -869,6 +968,9 @@ function ZoteroApp() {
     setOpenBranches(new Set());
     setColFilter("");
     setNotice("");
+    // Tags belong to a library, so none carries over; the order and the type do
+    filtersNow.current = { ...filtersNow.current, tags: [] };
+    setFilters(filtersNow.current);
     (async () => {
       try {
         const r = await callTool<{ collections: Collection[] }>("zotero_list_collections", { library: libraryId });
@@ -905,6 +1007,9 @@ function ZoteroApp() {
     setCiting("");
     setNotice("");
     setSidebarShut(true);
+    // A tag chosen in one collection may not exist in the next
+    filtersNow.current = { ...filtersNow.current, tags: [] };
+    setFilters(filtersNow.current);
     void runSearch(libraryId, 0, key, query);
   };
 
@@ -948,6 +1053,17 @@ function ZoteroApp() {
       setBlockedLink(url);
     }
   };
+
+  const applyFilters = (next: ListFilters) => {
+    filtersNow.current = next;
+    setFilters(next);
+    setDetail(null);
+    setAdding(false);
+    setCiting("");
+    setNotice("");
+    void runSearch(libraryId, 0, selectedCol, query, next);
+  };
+  const toggleFilterTag = (tag: string) => applyFilters({ ...filtersNow.current, tags: toggleTag(filtersNow.current.tags, tag) });
 
   const pick = (item: SimpleItem, on: boolean) => {
     setPicked((prev) => {
@@ -1035,7 +1151,7 @@ function ZoteroApp() {
               {path.length > 1 && <div className="crumbs">{path.slice(0, -1).join(" › ")}</div>}
               <h1>{collectionName}</h1>
               <div className="count" role="status">
-                {!ready ? "Loading…" : query ? `${shown} matching “${query}”` : shown}
+                {!ready ? "Loading…" : [query ? `${shown} matching “${query}”` : shown, filterSummary(filters)].filter(Boolean).join(" · ")}
               </div>
             </div>
             <form className="search" role="search" onSubmit={submitSearch}>
@@ -1105,6 +1221,7 @@ function ZoteroApp() {
                 setItems((list) => list.map((i) => (i.key === detail.item.key ? { ...i, tags } : i)));
               }}
               onNoteAdded={() => loadItem(detail.item.key)}
+              onTag={toggleFilterTag}
             />
           )}
 
@@ -1135,6 +1252,39 @@ function ZoteroApp() {
                 )}
               </div>
             </>
+          )}
+
+          {view === "list" && ready && (
+            <div className="filter-bar">
+              <span className="filter-group">
+                <label htmlFor="sort" className="section-label">Sort</label>
+                <select id="sort" className="input" value={filters.sort} onChange={(e) => applyFilters({ ...filters, sort: e.target.value })}>
+                  {SORTS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+                </select>
+              </span>
+              <span className="filter-group">
+                <label htmlFor="type-filter" className="section-label">Type</label>
+                <select id="type-filter" className="input" value={filters.itemType} onChange={(e) => applyFilters({ ...filters, itemType: e.target.value })}>
+                  <option value="">All types</option>
+                  {TYPE_FILTERS.map((t) => <option key={t} value={t}>{typeLabel(t)}</option>)}
+                </select>
+              </span>
+              <button type="button" className="button is-plain" aria-expanded={tagsOpen} aria-controls="tag-browser" onClick={() => setTagsOpen(!tagsOpen)}>
+                {tagsOpen ? "Hide tags" : "Tags"}
+              </button>
+              {filters.tags.map((t) => (
+                <button key={t} type="button" className="tag is-button is-chosen" onClick={() => toggleFilterTag(t)} aria-label={`Stop filtering by the tag ${t}`}>
+                  {t} <span aria-hidden="true">×</span>
+                </button>
+              ))}
+              {isFiltered(filters) && (
+                <button type="button" className="link-button" onClick={() => applyFilters({ ...filters, itemType: "", tags: [] })}>Clear filters</button>
+              )}
+            </div>
+          )}
+
+          {view === "list" && ready && tagsOpen && (
+            <TagBrowser library={libraryId} collectionKey={selectedCol} chosen={filters.tags} onToggle={toggleFilterTag} />
           )}
 
           {view === "list" && ready && (items.length > 0 || picked.size > 0) && (
@@ -1172,13 +1322,19 @@ function ZoteroApp() {
               {!ready && <div className="loading"><span className="spinner" aria-hidden="true" /> Loading your library…</div>}
               {ready && items.length === 0 && !loading && !error && (
                 <div className="empty">
-                  {query ? `Nothing in ${selectedCol ? "this collection" : "the library"} matches “${query}”.` : "There are no items here yet."}
+                  {isFiltered(filters)
+                    ? `Nothing in ${selectedCol ? "this collection" : "the library"} matches${query ? ` “${query}” with` : ""} these filters (${filterSummary(filters)}).`
+                    : query ? `Nothing in ${selectedCol ? "this collection" : "the library"} matches “${query}”.` : "There are no items here yet."}
+                  {isFiltered(filters) && (
+                    <> <button type="button" className="link-button" onClick={() => applyFilters({ ...filters, itemType: "", tags: [] })}>Clear filters</button></>
+                  )}
                 </div>
               )}
               <ul className={`item-list${loading ? " is-busy" : ""}`} aria-busy={loading}>
                 {items.map((it) => (
                   <ItemCard key={it.key} item={it} onOpen={() => loadItem(it.key)}
-                    picked={picked.has(it.key)} canPick={picked.size < MAX_PICKED} onPick={(on) => pick(it, on)} />
+                    picked={picked.has(it.key)} canPick={picked.size < MAX_PICKED} onPick={(on) => pick(it, on)}
+                    chosenTags={filters.tags} onTag={toggleFilterTag} />
                 ))}
               </ul>
               {total > PAGE_SIZE && (

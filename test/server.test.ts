@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accessSettings, isAllowed, presentedToken } from "../auth.js";
-import { defaultLibraryId, listConfiguredLibraries, noteSnippet, noteText, simplifyItem } from "../server.js";
+import { defaultLibraryId, listConfiguredLibraries, mergeTags, noteSnippet, noteText, simplifyItem } from "../server.js";
 
 const SECRET = "a-long-enough-secret-value";
 
@@ -85,4 +85,18 @@ test("an item with an empty title is shown as untitled, so it can still be opene
   assert.equal(simplifyItem({ key: "BOOK0001", version: 1, data: { itemType: "book", title: "" } }).title, "(untitled)");
   assert.equal(simplifyItem({ key: "BOOK0002", version: 1, data: { itemType: "book", title: "   " } }).title, "(untitled)");
   assert.equal(simplifyItem({ key: "BOOK0003", version: 1, data: { itemType: "book" } }).title, "(untitled)");
+});
+
+test("a tag listed twice by Zotero appears once, and the most used tag comes first", () => {
+  const tags = mergeTags([
+    { tag: "methods", meta: { type: 0, numItems: 5 } },
+    { tag: "Humans", meta: { type: 1, numItems: 9 } },
+    { tag: "methods", meta: { type: 1, numItems: 7 } },
+    { tag: "bare" },
+  ]);
+  assert.deepEqual(tags, [
+    { tag: "methods", numItems: 12, automatic: false },
+    { tag: "Humans", numItems: 9, automatic: true },
+    { tag: "bare", numItems: 0, automatic: false },
+  ]);
 });

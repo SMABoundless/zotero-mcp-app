@@ -244,3 +244,17 @@ select.input { width: auto; max-width: 100%; }
   color: var(--oa-text); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .full-text { margin-top: 6px; }
+
+/* ── Sorting, filtering and the tag browser ───────────────────────────────── */
+.filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 10px; }
+.filter-bar .section-label { margin: 0; }
+.filter-bar select.input { padding-top: 5px; padding-bottom: 5px; }
+.tag.is-button { border: 1px solid transparent; font-family: inherit; cursor: pointer; gap: 6px; text-align: left; }
+.tag.is-button:hover { border-color: var(--oa-border-strong); }
+.tag.is-button.is-chosen { background: var(--oa-accent); color: var(--oa-accent-on); }
+.tag-count { font-size: 0.6875rem; font-variant-numeric: tabular-nums; }
+.tag-browser { margin-bottom: 10px; }
+.tag-browser-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.tag-browser-head .input { flex: 1 1 200px; max-width: 320px; }
+.tag-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; max-height: 220px; overflow-y: auto; }
+.filter-group { display: inline-flex; align-items: center; gap: 8px; }

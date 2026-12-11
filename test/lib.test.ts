@@ -88,3 +88,29 @@ test("the branches above a collection are the ones to open", () => {
   assert.deepEqual(ancestorKeys(cols, null), []);
   assert.deepEqual(ancestorKeys([col("L1", "One", "L2"), col("L2", "Two", "L1")], "L1"), ["L2", "L1"]);
 });
+
+import { filterSummary, isFiltered, NO_FILTERS, searchArgs, SORTS, toggleTag, TYPE_FILTERS } from "../src/lib.js";
+
+test("the filters become what the search tool is asked for", () => {
+  assert.deepEqual(searchArgs(NO_FILTERS), { sort: "dateModified", direction: "desc" });
+  assert.deepEqual(searchArgs({ sort: "oldest", itemType: "book", tags: ["methods", "to read"] }),
+    { sort: "date", direction: "asc", itemType: "book", tag: ["methods", "to read"] });
+  assert.deepEqual(searchArgs({ sort: "no such order", itemType: "", tags: [] }), { sort: "dateModified", direction: "desc" });
+  assert.equal(new Set(SORTS.map(s => s.id)).size, SORTS.length);
+  assert.ok(TYPE_FILTERS.includes("journalArticle"));
+});
+
+test("a list is filtered by a type or by tags, not by its order", () => {
+  assert.equal(isFiltered(NO_FILTERS), false);
+  assert.equal(isFiltered({ ...NO_FILTERS, sort: "title" }), false);
+  assert.equal(isFiltered({ ...NO_FILTERS, itemType: "book" }), true);
+  assert.equal(isFiltered({ ...NO_FILTERS, tags: ["x"] }), true);
+});
+
+test("a tag is switched on and off, and the filters are said in words", () => {
+  assert.deepEqual(toggleTag(["a"], "b"), ["a", "b"]);
+  assert.deepEqual(toggleTag(["a", "b"], "a"), ["b"]);
+  assert.equal(filterSummary(NO_FILTERS), "");
+  assert.equal(filterSummary({ sort: "title", itemType: "journalArticle", tags: ["methods", "to read"] }), "type: journal article, tagged “methods” and “to read”");
+  assert.equal(filterSummary({ ...NO_FILTERS, tags: ["x"] }), "tagged “x”");
+});

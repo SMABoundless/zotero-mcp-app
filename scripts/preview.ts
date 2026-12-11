@@ -52,11 +52,30 @@ const HOST = `
     zotero_list_collections: () => ({ collections: DATA.collections }),
     zotero_search: (a) => {
       const q = (a.query || "").toLowerCase();
-      const all = DATA.items.filter((i) => !q || i.title.toLowerCase().includes(q));
+      const wanted = [].concat(a.tag || []);
+      const narrowed = Boolean(a.itemType) || wanted.length > 0;
+      const all = DATA.items
+        .filter((i) => !q || i.title.toLowerCase().includes(q))
+        .filter((i) => !a.itemType || i.itemType === a.itemType)
+        .filter((i) => wanted.every((t) => i.tags.includes(t)));
+      const by = { title: (i) => i.title.toLowerCase(), creator: (i) => i.creators[0] || "", date: (i) => i.year }[a.sort];
+      if (by) all.sort((x, y) => (by(x) < by(y) ? -1 : by(x) > by(y) ? 1 : 0) * (a.direction === "desc" ? -1 : 1));
+      else if (a.sort === "dateAdded") all.reverse();
       const scoped = a.collectionKey === "C5" ? [] : a.collectionKey ? all.slice(0, 4) : all;
-      const padded = a.collectionKey || q ? scoped.length : 312;
+      const padded = a.collectionKey || q || narrowed ? scoped.length : 312;
       const start = a.start || 0;
       return { items: scoped.slice(0, a.limit || 10), totalResults: padded, hasMore: start + 10 < padded };
+    },
+    // The tags on the made-up items, most used first, plus enough invented ones to need "Show more"
+    zotero_list_tags: (a) => {
+      const wanted = a.withTags || [];
+      const counts = {};
+      for (const i of DATA.items) if (wanted.every((t) => i.tags.includes(t))) for (const t of i.tags) counts[t] = (counts[t] || 0) + 1;
+      if (wanted.length === 0) for (let n = 1; n <= 80; n++) counts["invented tag " + n] = 1;
+      const q = (a.query || "").toLowerCase();
+      const all = Object.entries(counts).filter(([t]) => !q || t.toLowerCase().includes(q)).sort((x, y) => y[1] - x[1]).map(([tag, numItems]) => ({ tag, numItems, automatic: false }));
+      const start = a.start || 0, limit = a.limit || 60;
+      return { tags: all.slice(start, start + limit), hasMore: start + limit < all.length };
     },
     zotero_get_item: (a) => ({
       item: DATA.items.find((i) => i.key === a.itemKey) || DATA.items[0],
