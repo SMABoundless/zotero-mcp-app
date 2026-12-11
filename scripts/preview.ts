@@ -30,11 +30,13 @@ const item = (n: number, over: Record<string, unknown> = {}) => ({
   tags: n % 2 ? ["methods", "to read"] : [], collections: ["C1"], numChildren: 2,
   ...over,
 });
+// Items with a DOI get a full-text link, as the server gives them
+const linked = (i: ReturnType<typeof item>) => ({ ...i, full_text: i.doi ? { url: `https://libkey.io/${i.doi}`, via: "LibKey" } : null });
 const items = [
   item(1), item(2, { itemType: "book", title: "An Invented Book", publicationTitle: "", doi: "", abstractNote: "" }),
   item(3, { itemType: "thesis", title: "A sample thesis with a title long enough that it runs on to a second line in a narrow view", tags: ["a rather long tag name", "x"] }),
   ...Array.from({ length: 22 }, (_, i) => item(i + 4)),
-];
+].map(linked);
 
 const HOST = `
   const DATA = ${JSON.stringify({ collections, items })};
@@ -63,6 +65,21 @@ const HOST = `
     }),
     zotero_add_tags: (a) => ({ ok: true, added: a.tags, allTags: ["methods", ...a.tags] }),
     zotero_add_note: () => ({ ok: true, key: "N2" }),
+    // A made-up file in the format asked for
+    zotero_export: (a) => {
+      const format = a.format || "ris";
+      const chosen = (a.itemKeys || []).length ? DATA.items.filter((i) => a.itemKeys.includes(i.key)) : DATA.items.filter((i) => i.collections.includes(a.collectionKey));
+      if (chosen.length === 0) return { ok: false, format, count: 0, total: 0, filename: "", mime_type: "", content: "", message: "This collection has no items to export." };
+      const ext = { ris: "ris", bibtex: "bib", biblatex: "bib", csljson: "json", csv: "csv" }[format];
+      const one = (i) => format === "ris"
+        ? "TY  - JOUR\\nTI  - " + i.title + "\\nAU  - " + (i.creators[0] || "") + "\\nPY  - " + i.year + "\\nER  - \\n"
+        : format === "csv" ? '"' + i.key + '","' + i.itemType + '","' + i.year + '","' + i.title + '"'
+        : format === "csljson" ? '  { "id": "' + i.key + '", "title": "' + i.title + '" }'
+        : "@article{" + i.key.toLowerCase() + ",\\n\\ttitle = {" + i.title + "},\\n\\tyear = {" + i.year + "},\\n}\\n";
+      const body = chosen.map(one).join(format === "csljson" ? ",\\n" : "\\n");
+      const content = format === "csv" ? '"Key","Item Type","Publication Year","Title"\\n' + body : format === "csljson" ? '{ "items": [\\n' + body + "\\n] }" : body;
+      return { ok: true, format, count: chosen.length, total: chosen.length, filename: "zotero-" + String(a.label || "items").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) + "." + ext, mime_type: "text/plain", content };
+    },
     // Made-up references; numbered styles get numbers, and the empty collection has more than 150 items
     zotero_cite: (a) => {
       const style = a.style || "apa";
@@ -101,12 +118,16 @@ const HOST = `
     const m = event.data;
     if (event.source !== frame.contentWindow || !m || m.jsonrpc !== "2.0") return;
     if (m.method === "ui/initialize") {
-      send({ id: m.id, result: { protocolVersion: m.params.protocolVersion, hostInfo: { name: "preview", version: "1.0.0" }, hostCapabilities: { serverTools: {}, openLinks: {} }, hostContext: {} } });
+      send({ id: m.id, result: { protocolVersion: m.params.protocolVersion, hostInfo: { name: "preview", version: "1.0.0" }, hostCapabilities: { serverTools: {}, openLinks: {}, downloadFile: {} }, hostContext: {} } });
     } else if (m.method === "ui/notifications/size-changed") {
       if (m.params && m.params.height) frame.style.height = m.params.height + "px";
     } else if (m.method === "tools/call") {
       const tool = tools[m.params.name];
       setTimeout(() => reply(m.id, tool ? tool(m.params.arguments || {}) : { error: "The preview has no such tool." }), 150);
+    } else if (m.method === "ui/download-file") {
+      // Saved nowhere: kept so a check can see what would have been saved. "#nodownload" stands in for a host that refuses
+      (window.__downloads = window.__downloads || []).push(m.params.contents[0].resource);
+      send({ id: m.id, result: location.hash.includes("nodownload") ? { isError: true } : {} });
     } else if (m.method === "ui/open-link") {
       send({ id: m.id, result: { isError: true } });
     } else if (m.id !== undefined && m.method) {

@@ -20,11 +20,11 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its twelve tools, says which only read, and registers the view", async () => {
+test("the server lists its thirteen tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
-      "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_get_fulltext", "zotero_get_item",
+      "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item",
       "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_open", "zotero_search",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
@@ -316,5 +316,89 @@ test("what cannot be cited is an error that says what to do", async () => {
     assert.match(await said({}), /Give the keys of the items to cite, or the key of a collection/);
     assert.match(await said({ itemKeys: ["AAAA0001"], style: "apa&format=json" }), /is not a style ID/);
     assert.equal(calls.length, before, "nothing is asked of Zotero for a request that cannot be right");
+  });
+});
+
+const ris = (title: string) => `TY  - JOUR\nTI  - ${title}\nER  - \n`;
+const risType = { "content-type": "application/x-research-info-systems" };
+
+test("exporting chosen items returns the file Zotero wrote, and names the keys it does not have", async () => {
+  const routes: Route[] = [
+    { match: asked("/users/111/items", "ris"), reply: ris("First") + "\n" + ris("Second"), headers: risType },
+    { match: asked("/users/111/items", "keys"), reply: "AAAA0001\nZZZZ0002\n", headers: { "content-type": "text/plain" } },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_export", arguments: { itemKeys: ["AAAA0001", "ZZZZ0002", "GONE0003"], label: "My reading" } });
+    assert.ok(!result.isError);
+    const data = jsonOf<{ format: string; count: number; total: number; filename: string; mime_type: string; content: string; not_found: string[] }>(result);
+    assert.deepEqual([data.format, data.count, data.total, data.filename, data.mime_type], ["ris", 2, 3, "zotero-my-reading.ris", "application/x-research-info-systems"]);
+    assert.equal(data.content, ris("First") + "\n" + ris("Second"));
+    assert.deepEqual(data.not_found, ["GONE0003"]);
+    assert.ok(calls.every(c => c.method === "GET"), "exporting only reads");
+    assert.equal(calls[0].url.searchParams.get("itemKey"), "AAAA0001,ZZZZ0002,GONE0003");
+  });
+});
+
+test("a collection is exported page by page into one file, in the format asked for", async () => {
+  const page = (call: Call) => {
+    const start = Number(call.url.searchParams.get("start") ?? 0);
+    return Array.from({ length: start === 0 ? 100 : 20 }, (_, i) => `\n@article{k${start + i},\n\ttitle = {T},\n}\n`).join("");
+  };
+  const routes: Route[] = [{ match: asked("/users/111/collections/COLL0001/items/top", "bibtex"), reply: page, headers: { "content-type": "application/x-bibtex", "Total-Results": "120" } }];
+  await withServer(routes, async ({ client, calls }) => {
+    const data = jsonOf<{ ok: boolean; count: number; total: number; filename: string; content: string; message?: string }>(
+      await client.callTool({ name: "zotero_export", arguments: { collectionKey: "COLL0001", format: "BibTeX", label: "Thesis" } }));
+    assert.deepEqual([data.ok, data.count, data.total, data.filename, data.message], [true, 120, 120, "zotero-thesis.bib", undefined]);
+    assert.ok(data.content.includes("@article{k0,") && data.content.includes("@article{k119,"));
+    assert.deepEqual(calls.map(c => c.url.searchParams.get("start")), ["0", "100"]);
+    assert.equal(calls[0].url.searchParams.get("itemType"), "-attachment");
+  });
+});
+
+test("CSL JSON, which Zotero sends as JSON, is still returned as the file's text", async () => {
+  const routes: Route[] = [{ match: asked("/users/111/items", "csljson"), reply: { items: [{ id: "1", title: "First" }] }, headers: { "content-type": "application/vnd.citationstyles.csl+json" } }];
+  await withServer(routes, async ({ client }) => {
+    const data = jsonOf<{ count: number; filename: string; content: string }>(await client.callTool({ name: "zotero_export", arguments: { itemKeys: ["AAAA0001"], format: "json" } }));
+    assert.deepEqual([data.count, data.filename], [1, "zotero-aaaa0001.json"]);
+    assert.deepEqual(JSON.parse(data.content), { items: [{ id: "1", title: "First" }] });
+  });
+});
+
+test("what cannot be exported is an error that says what to do", async () => {
+  const routes: Route[] = [
+    { match: asked("/users/111/items", "ris"), reply: "", headers: risType },
+    { match: asked("/users/111/items", "keys"), reply: "", headers: { "content-type": "text/plain" } },
+    { match: asked("/users/111/collections/EMPTY001/items/top", "ris"), reply: "", headers: { ...risType, "Total-Results": "0" } },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const said = async (args: Record<string, unknown>) => {
+      const result = await client.callTool({ name: "zotero_export", arguments: args });
+      assert.equal(result.isError, true, JSON.stringify(args));
+      return jsonOf<{ message: string }>(result).message;
+    };
+    assert.match(await said({ itemKeys: ["GONE0003"] }), /None of these items is in the library/);
+    assert.match(await said({ collectionKey: "EMPTY001" }), /no items to export/);
+    const before = calls.length;
+    assert.match(await said({ itemKeys: ["AAAA0001"], format: "pdf" }), /is not an export format.*ris, bibtex, biblatex, csljson, csv/);
+    assert.match(await said({}), /Give the keys of the items to export, or the key of a collection/);
+    assert.equal(calls.length, before);
+  });
+});
+
+test("items carry a full-text link when they have a DOI", async () => {
+  await withServer([{ match: on("GET", "/users/111/items/top"), reply: [record("AAAA0001", { itemType: "journalArticle", title: "With", DOI: "10.1000/xyz" }), record("BBBB0002", { itemType: "book", title: "Without" })] }], async ({ client }) => {
+    const data = jsonOf<{ items: { full_text: { url: string; via: string } | null }[] }>(await client.callTool({ name: "zotero_search", arguments: {} }));
+    assert.deepEqual(data.items.map(i => i.full_text), [{ url: "https://libkey.io/10.1000/xyz", via: "LibKey" }, null]);
+  });
+});
+
+test("a collection of more than 500 items is exported up to 500, and says so", async () => {
+  const page = (call: Call) => Array.from({ length: 100 }, (_, i) => ris(`T${Number(call.url.searchParams.get("start")) + i}`)).join("\n");
+  await withServer([{ match: asked("/users/111/collections/BIG00001/items/top", "ris"), reply: page, headers: { ...risType, "Total-Results": "620" } }], async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_export", arguments: { collectionKey: "BIG00001" } });
+    assert.ok(!result.isError);
+    const data = jsonOf<{ count: number; total: number; message: string }>(result);
+    assert.deepEqual([data.count, data.total, calls.length], [500, 620, 5]);
+    assert.match(data.message, /has 620 items; the first 500 \(by title\) are in the file/);
   });
 });

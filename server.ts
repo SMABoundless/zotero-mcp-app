@@ -9,6 +9,8 @@ import path from "node:path";
 import { z } from "zod";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
 import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
+import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
+import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -125,6 +127,8 @@ export interface SimpleItem {
   collections: string[];
   parentItem?: string;
   numChildren: number;
+  /** Where to look for full text through a library; null when the item has nothing to look it up by, or links are off */
+  full_text: FullTextLink | null;
   dateAdded?: string;
   dateModified?: string;
 }
@@ -168,6 +172,8 @@ async function zoteroFetch(
   return { res, body };
 }
 
+const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
 export function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
   const d = raw.data;
   const creators = (d.creators ?? []).map(c =>
@@ -190,6 +196,12 @@ export function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
     collections:      d.collections ?? [],
     parentItem:       d.parentItem,
     numChildren:      raw.meta?.numChildren ?? 0,
+    full_text:        d.itemType === "note" || d.itemType === "attachment" ? null : fullTextLink({
+      doi: d.DOI || /^\s*DOI:\s*(\S+)\s*$/im.exec(str(d.extra))?.[1],
+      pmid: pmidFromExtra(d.extra),
+      title: d.title, journal: d.publicationTitle ?? d.bookTitle, year, author: creators[0],
+      volume: str(d.volume), issue: str(d.issue), firstPage: str(d.pages).split(/[-–]/)[0].trim(), type: d.itemType,
+    }),
     dateAdded:        (d as Record<string, unknown>).dateAdded as string | undefined,
     dateModified:     (d as Record<string, unknown>).dateModified as string | undefined,
   };
@@ -492,6 +504,75 @@ export async function cite(
   }
 }
 
+// ── Export ───────────────────────────────────────────────────────────────────
+
+export interface ExportResult {
+  ok: boolean;
+  message?: string;
+  format: string;
+  /** How many items are in the file, and how many there were to export */
+  count: number;
+  total: number;
+  filename: string;
+  mime_type: string;
+  /** The file's text */
+  content: string;
+  not_found?: string[];
+}
+
+/** Chosen items, or every top-level item of a collection, in a file format Zotero writes. Only reads. */
+export async function exportItems(
+  libInput: LibraryInput | undefined,
+  input: { itemKeys?: string[]; collectionKey?: string; format?: string; label?: string },
+): Promise<ExportResult> {
+  const format = exportFormat(input.format);
+  const none = { count: 0, total: 0, filename: "", mime_type: "", content: "" };
+  if (!format) return { ok: false, format: String(input.format), ...none, message: `“${String(input.format).slice(0, 40)}” is not an export format. Choose one of: ${EXPORT_FORMATS.map(f => f.id).join(", ")}.` };
+  const keys = [...new Set((input.itemKeys ?? []).map(k => k.trim()).filter(Boolean))];
+  if (keys.length === 0 && !input.collectionKey) return { ok: false, format: format.id, ...none, message: "Give the keys of the items to export, or the key of a collection." };
+  if (keys.length > MAX_EXPORT_KEYS) return { ok: false, format: format.id, ...none, message: `At most ${MAX_EXPORT_KEYS} chosen items can be exported at once; ${keys.length} were given. To export more, export a collection.` };
+  const lib = resolveLibrary(libInput);
+  // CSL JSON comes back already parsed; the file is its text
+  const asText = (body: unknown): string => (typeof body === "string" ? body : JSON.stringify(body, null, 2));
+  const file = { format: format.id, mime_type: format.mimeType };
+
+  if (keys.length > 0) {
+    const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: keys.join(","), format: format.id } });
+    const content = asText(body);
+    const count = countRecords(format, content);
+    // Zotero leaves out keys it does not have without saying so; the keys are asked for to name them
+    let not_found: string[] = [];
+    if (count < keys.length) {
+      const have = await zoteroFetch(lib, "/items", { query: { itemKey: keys.join(","), format: "keys" } });
+      const present = new Set(String(have.body).split(/\s+/).filter(Boolean));
+      not_found = keys.filter(k => !present.has(k));
+    }
+    if (count === 0) return { ok: false, ...file, ...none, message: "None of these items is in the library. Check the item keys." };
+    return {
+      ok: true, ...file, count, total: keys.length, filename: exportFilename(format, input.label || (count === 1 ? keys[0] : `${count}-items`)), content,
+      ...(not_found.length > 0 ? { not_found, message: `Not in the library, and left out: ${not_found.join(", ")}.` } : {}),
+    };
+  }
+
+  const pages: string[] = [];
+  let total = 0;
+  for (let start = 0; start < MAX_EXPORT_ITEMS; start += EXPORT_PAGE) {
+    const { res, body } = await zoteroFetch(lib, `/collections/${input.collectionKey}/items/top`, {
+      query: { format: format.id, itemType: "-attachment", limit: EXPORT_PAGE, start, sort: "title", direction: "asc" },
+    });
+    pages.push(asText(body));
+    total = parseInt(res.headers.get("Total-Results") ?? "0", 10) || 0;
+    if (start + EXPORT_PAGE >= total) break;
+  }
+  const content = joinPages(format, pages);
+  const count = countRecords(format, content);
+  if (count === 0) return { ok: false, ...file, ...none, message: "This collection has no items to export." };
+  return {
+    ok: true, ...file, count, total: Math.max(total, count), filename: exportFilename(format, input.label || input.collectionKey || ""), content,
+    ...(total > count ? { message: `This collection has ${total.toLocaleString("en-US")} items; the first ${count.toLocaleString("en-US")} (by title) are in the file. For the rest, export from Zotero itself.` } : {}),
+  };
+}
+
 async function fetchItemVersionAndTags(lib: LibrarySpec, itemKey: string): Promise<{ version: number; tags: string[] }> {
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
   const raw = body as ZoteroItemRaw;
@@ -522,7 +603,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 // Tools that only read. The others add to the library; none deletes or overwrites.
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
-  "zotero_get_template", "zotero_list_libraries", "zotero_cite",
+  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export",
 ]);
 
 /** Registers a tool from its fields, and tells the host whether it reads or writes. */
@@ -549,7 +630,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.4.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.5.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -577,6 +658,7 @@ export function createServer(): McpServer {
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_fulltext      — extracted PDF text for an attachment",
         "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
+        "  zotero_export            — the items as RIS, BibTeX, BibLaTeX, CSL JSON or CSV",
         "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
         "  zotero_create_item       — add a new item by hand (journalArticle, book, webpage, ...)",
         "  zotero_add_note          — attach an HTML note to an item",
@@ -870,6 +952,30 @@ export function createServer(): McpServer {
     async ({ itemKeys, collectionKey, style, locale, library }) => {
       try {
         const result = await cite(library, { itemKeys, collectionKey, style, locale });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── export ───────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_export",
+    "Export items in a file format other reference managers and LaTeX read: " + EXPORT_FORMATS.map(f => `${f.id} (${f.name})`).join(", ") + ". " +
+      "Give itemKeys (up to 50) for chosen items, or collectionKey for every item in a collection (up to 500). " +
+      "Returns the file's text in `content` with a suggested `filename`. Zotero does the converting: do not write RIS or BibTeX yourself.",
+    {
+      itemKeys:      z.array(z.string()).max(50).optional().describe("Keys of the items to export, up to 50"),
+      collectionKey: z.string().optional().describe("Instead of itemKeys: export every top-level item in this collection (up to 500)"),
+      format:        z.string().optional().describe("ris (default), bibtex, biblatex, csljson or csv"),
+      label:         z.string().optional().describe("Words for the file name, e.g. the collection's name"),
+      library:       LibrarySchema,
+    },
+    async ({ itemKeys, collectionKey, format, label, library }) => {
+      try {
+        const result = await exportItems(library, { itemKeys, collectionKey, format, label });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };

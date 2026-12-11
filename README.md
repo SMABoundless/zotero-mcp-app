@@ -13,6 +13,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 
 **Write** (requires an API key with write permission)
 - `zotero_cite` — formatted citations and a bibliography in any citation style (APA, Chicago, MLA, Vancouver, …), for chosen items or a whole collection; Zotero does the formatting
+- `zotero_export` — chosen items or a whole collection as RIS, BibTeX, BibLaTeX, CSL JSON or CSV; Zotero does the converting
 - `zotero_add_by_identifier` — add an item from its DOI, ISBN or PubMed ID; the details are looked up (DOI system and Crossref, PubMed, Open Library) and the item is not added twice
 - `zotero_create_item` — add any item type (journalArticle, book, thesis, …)
 - `zotero_add_note` — attach an HTML note to an existing item
@@ -84,11 +85,29 @@ The server logs which libraries it can see on startup.
 The server can read and change your library, so over HTTP it is closed by default.
 
 | `MCP_AUTH_TOKEN` | Who can connect |
+| `LIBKEY_LIBRARY_ID`, `LINK_RESOLVER_URL`, `FULL_TEXT_LINKS`, `FULL_TEXT_LINK_NAME` | Where "Full text" links go; see below |
 |---|---|
 | not set | This computer only (`127.0.0.1`) |
 | set (16 characters or more) | Any computer, but every request to `/mcp` and `/api` must carry the secret, as `Authorization: Bearer <secret>` or `?key=<secret>` |
 
 `/health` answers without the secret and says only that the server is running. The stdio mode used by Claude Desktop is not affected.
+
+## Full-text links
+
+Each item with a DOI has a "Full text" link that sends the reader to a copy through a library. It is a plain link: nothing is loaded or sent until someone clicks it. The settings are the same as in the OpenAlex, ERIC and Scopus apps.
+
+| To get | Set | A link looks like |
+|---|---|---|
+| LibKey, each reader choosing their own library (the default) | nothing | `https://libkey.io/10.7717/peerj.4375` |
+| LibKey for one library | `LIBKEY_LIBRARY_ID=603` | `https://libkey.io/libraries/603/10.7717/peerj.4375` |
+| Your library's link resolver | `LINK_RESOLVER_URL=https://resolver.example.edu/openurl` | that address with the item's details added (OpenURL) |
+| A proxy or any other address | `LINK_RESOLVER_URL=https://ezproxy.example.edu/login?url=https://doi.org/{doi}` | the template filled in |
+| No links | `FULL_TEXT_LINKS=off` | — |
+
+- **LibKey** is a service libraries subscribe to. With no library number, a reader picks their library the first time and LibKey remembers it in their browser. Your library's number is the one after `/libraries/` in the LibKey or BrowZine addresses your library uses. LibKey links need a DOI, so items without one have no link.
+- **A link resolver** can also look an item up by its title, so items without a DOI get a link too. A template may use `{doi}`, `{doi_url}`, `{pmid}`, `{title}`, `{journal}`, `{year}`, `{author}`, `{volume}`, `{issue}` and `{page}`.
+- **`FULL_TEXT_LINK_NAME`** is what the link calls its destination, e.g. `Example University Library`.
+- A setting the app cannot use is ignored, and the server says so in its log when it starts.
 
 ## Deploy to Render
 
@@ -107,6 +126,10 @@ The server can read and change your library, so over HTTP it is closed by defaul
 > "Give me an APA reference list for the items in my 'Thesis' collection."
 > "How do I cite item `ABCD1234` in Chicago style?"
 > Claude calls `zotero_cite`. In the view, tick items and choose "Create bibliography", or open an item and choose "Show citation".
+
+**Export**
+> "Export my 'Thesis' collection as BibTeX."
+> Claude calls `zotero_export`. In the view, tick items and choose "Export", or use "Export collection"; then "Download file" or copy the text.
 
 **Add a new source**
 > "Add 10.1038/nature12373 to Zotero." (or an ISBN, or a PubMed ID)
@@ -130,7 +153,7 @@ The server can read and change your library, so over HTTP it is closed by defaul
 ## Checking your work
 
 ```bash
-npm test                          # 55 tests; none of them contacts Zotero or a lookup service
+npm test                          # 78 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -148,6 +171,8 @@ zotero-mcp-app/
 ├── main.ts              # HTTP and stdio start-up
 ├── auth.ts              # who may reach the HTTP server
 ├── cite.ts              # takes apart the formatted references Zotero returns
+├── export.ts            # export formats, and joining the pages of a long export
+├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
 ├── mcp-app.html         # view entry (bundled by Vite into one file)
 ├── src/mcp-app.tsx      # the view (React)
