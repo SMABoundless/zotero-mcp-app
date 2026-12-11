@@ -164,3 +164,58 @@ export function rangeText(start: number, shown: number, total: number): string {
   if (shown >= total) return `${n(total)} ${total === 1 ? "item" : "items"}`;
   return `${n(start + 1)}–${n(start + shown)} of ${n(total)}`;
 }
+
+// ── Sorting and filtering the list ───────────────────────────────────────────
+
+/** The orders offered for the list, as the server's sort and direction. */
+export const SORTS = [
+  { id: "modified", label: "Recently changed", sort: "dateModified", direction: "desc" },
+  { id: "added", label: "Recently added", sort: "dateAdded", direction: "desc" },
+  { id: "newest", label: "Newest publication", sort: "date", direction: "desc" },
+  { id: "oldest", label: "Oldest publication", sort: "date", direction: "asc" },
+  { id: "title", label: "Title, A to Z", sort: "title", direction: "asc" },
+  { id: "creator", label: "Author, A to Z", sort: "creator", direction: "asc" },
+] as const;
+
+/** The item types offered as a filter: the ones a research library mostly holds. */
+export const TYPE_FILTERS = [
+  "journalArticle", "book", "bookSection", "conferencePaper", "thesis", "report", "preprint", "webpage", "newspaperArticle", "magazineArticle", "document",
+] as const;
+
+export interface ListFilters {
+  /** One of SORTS' ids */
+  sort: string;
+  /** A Zotero item type, or "" for every type */
+  itemType: string;
+  /** Items must have all of these tags */
+  tags: string[];
+}
+
+export const NO_FILTERS: ListFilters = { sort: "modified", itemType: "", tags: [] };
+
+/** What to send the search tool for these filters. */
+export function searchArgs(filters: ListFilters): { sort: string; direction: string; itemType?: string; tag?: string[] } {
+  const order = SORTS.find((s) => s.id === filters.sort) ?? SORTS[0];
+  return {
+    sort: order.sort,
+    direction: order.direction,
+    ...(filters.itemType ? { itemType: filters.itemType } : {}),
+    ...(filters.tags.length > 0 ? { tag: filters.tags } : {}),
+  };
+}
+
+/** True when the list is narrowed (the order alone does not narrow it). */
+export const isFiltered = (filters: ListFilters): boolean => filters.itemType !== "" || filters.tags.length > 0;
+
+/** The tags with one switched: added if it was missing, removed if it was there. */
+export function toggleTag(tags: string[], tag: string): string[] {
+  return tags.includes(tag) ? tags.filter((t) => t !== tag) : [...tags, tag];
+}
+
+/** "3 items" narrowed down, in words: 'journal articles tagged "methods" and "to read"'. */
+export function filterSummary(filters: ListFilters): string {
+  const parts: string[] = [];
+  if (filters.itemType) parts.push(`type: ${typeLabel(filters.itemType).toLowerCase()}`);
+  if (filters.tags.length > 0) parts.push(`tagged ${filters.tags.map((t) => `“${t}”`).join(" and ")}`);
+  return parts.join(", ");
+}

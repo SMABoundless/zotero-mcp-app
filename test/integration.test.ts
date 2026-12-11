@@ -20,12 +20,12 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its thirteen tools, says which only read, and registers the view", async () => {
+test("the server lists its fourteen tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item",
-      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_open", "zotero_search",
+      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_open", "zotero_search",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
     assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item"]);
@@ -38,7 +38,7 @@ test("the server lists its thirteen tools, says which only read, and registers t
 
     const search = tools.find(t => t.name === "zotero_search")!;
     const fields = Object.keys((search.inputSchema as { properties?: object }).properties ?? {});
-    assert.deepEqual(fields.sort(), ["collectionKey", "itemType", "library", "limit", "qmode", "query", "start", "tag"]);
+    assert.deepEqual(fields.sort(), ["collectionKey", "direction", "itemType", "library", "limit", "qmode", "query", "sort", "start", "tag"]);
   });
 });
 
@@ -400,5 +400,46 @@ test("a collection of more than 500 items is exported up to 500, and says so", a
     const data = jsonOf<{ count: number; total: number; message: string }>(result);
     assert.deepEqual([data.count, data.total, calls.length], [500, 620, 5]);
     assert.match(data.message, /has 620 items; the first 500 \(by title\) are in the file/);
+  });
+});
+
+test("a search can be put in order and narrowed by type and by several tags at once", async () => {
+  await withServer([{ match: on("GET", "/users/111/items/top"), reply: [] }], async ({ client, calls }) => {
+    await client.callTool({ name: "zotero_search", arguments: { tag: ["methods", "to read"], itemType: "book", sort: "title" } });
+    const q = calls[0].url.searchParams;
+    assert.deepEqual(q.getAll("tag"), ["methods", "to read"], "each tag is sent on its own, which means all of them");
+    assert.deepEqual([q.get("itemType"), q.get("sort"), q.get("direction")], ["book", "title", "asc"]);
+
+    await client.callTool({ name: "zotero_search", arguments: { tag: "one tag", sort: "date", direction: "asc" } });
+    const q2 = calls[1].url.searchParams;
+    assert.deepEqual([q2.getAll("tag"), q2.get("itemType"), q2.get("sort"), q2.get("direction")], [["one tag"], "-attachment", "date", "asc"]);
+
+    await client.callTool({ name: "zotero_search", arguments: {} });
+    const q3 = calls[2].url.searchParams;
+    assert.deepEqual([q3.getAll("tag"), q3.get("sort"), q3.get("direction")], [[], "dateModified", "desc"]);
+
+    const bad = await client.callTool({ name: "zotero_search", arguments: { sort: "colour" } });
+    assert.equal(bad.isError, true, "an order Zotero does not have is refused");
+    assert.equal(calls.length, 3);
+  });
+});
+
+test("tags are listed most used first, for a library or a collection, and can be narrowed", async () => {
+  const tags = [{ tag: "methods", meta: { type: 0, numItems: 12 } }, { tag: "Humans", meta: { type: 1, numItems: 7 } }];
+  const routes: Route[] = [
+    { match: on("GET", "/users/111/items/top/tags"), reply: tags },
+    { match: on("GET", "/users/111/collections/COLL0001/items/top/tags"), reply: (call: Call) => Array.from({ length: Number(call.url.searchParams.get("limit")) }, (_, i) => ({ tag: `t${i}`, meta: { type: 0, numItems: 1 } })) },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const data = jsonOf<{ tags: unknown[]; hasMore: boolean }>(await client.callTool({ name: "zotero_list_tags", arguments: { query: " meth ", withTags: ["to read", "x"] } }));
+    assert.deepEqual(data, { tags: [{ tag: "methods", numItems: 12, automatic: false }, { tag: "Humans", numItems: 7, automatic: true }], hasMore: false });
+    const q = calls[0].url.searchParams;
+    assert.deepEqual([q.get("q"), q.get("qmode"), q.getAll("itemTag"), q.get("sort"), q.get("direction"), q.get("limit"), q.get("start")],
+      ["meth", "contains", ["to read", "x"], "numItems", "desc", "60", "0"]);
+
+    const page = jsonOf<{ tags: unknown[]; hasMore: boolean }>(await client.callTool({ name: "zotero_list_tags", arguments: { collectionKey: "COLL0001", limit: 5, start: 5 } }));
+    assert.deepEqual([page.tags.length, page.hasMore], [5, true], "a full page means there may be more");
+    assert.equal(calls[1].url.searchParams.get("start"), "5");
+    assert.ok(calls.every(c => c.method === "GET"));
   });
 });

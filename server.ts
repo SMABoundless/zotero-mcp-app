@@ -142,12 +142,14 @@ function prefix(lib: LibrarySpec): string {
 async function zoteroFetch(
   lib: LibrarySpec,
   endpoint: string,
-  opts: { method?: string; body?: unknown; query?: Record<string, string | number | undefined>; extraHeaders?: Record<string, string> } = {},
+  opts: { method?: string; body?: unknown; query?: Record<string, string | number | string[] | undefined>; extraHeaders?: Record<string, string> } = {},
 ): Promise<{ res: Response; body: unknown }> {
   const apiKey = requireEnv("ZOTERO_API_KEY");
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(opts.query ?? {})) {
-    if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    // A list is sent as the same name several times, which is how Zotero is asked for "all of these"
+    if (Array.isArray(v)) for (const one of v) { if (one !== "") qs.append(k, one); }
+    else if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
   }
   const url = `${ZOTERO_API}${prefix(lib)}${endpoint}${qs.toString() ? "?" + qs.toString() : ""}`;
   const headers: Record<string, string> = {
@@ -238,14 +240,66 @@ export async function listCollections(libInput?: LibraryInput): Promise<ZoteroCo
   return all;
 }
 
+/** What a list of items can be put in order by */
+export const SORT_KEYS = ["dateModified", "dateAdded", "title", "creator", "date", "itemType", "publicationTitle"] as const;
+export type SortKey = (typeof SORT_KEYS)[number];
+
+/** Dates start with the newest; names and titles start at A. */
+export const defaultDirection = (sort: SortKey): "asc" | "desc" =>
+  sort === "dateModified" || sort === "dateAdded" || sort === "date" ? "desc" : "asc";
+
+export interface TagCount { tag: string; numItems: number; /** Added by Zotero from the source's keywords, not by hand */ automatic: boolean }
+
+/**
+ * The tags on the items of a library or collection, the most used first.
+ * `withTags` narrows them to tags found on items that also have all of those tags.
+ */
+/**
+ * Zotero lists a tag twice when some items got it by hand and others from the
+ * source's keywords, and its order by count is only roughly right. Here each
+ * name appears once, with both counts added, and the order is put right.
+ */
+export function mergeTags(raw: Array<{ tag: string; meta?: { type?: number; numItems?: number } }>): TagCount[] {
+  const byName = new Map<string, TagCount>();
+  for (const t of raw) {
+    const seen = byName.get(t.tag);
+    const count = t.meta?.numItems ?? 0;
+    if (seen) { seen.numItems += count; seen.automatic = seen.automatic && t.meta?.type === 1; }
+    else byName.set(t.tag, { tag: t.tag, numItems: count, automatic: t.meta?.type === 1 });
+  }
+  return [...byName.values()].sort((a, b) => b.numItems - a.numItems);
+}
+
+export async function listTags(
+  libInput: LibraryInput | undefined,
+  params: { collectionKey?: string; q?: string; withTags?: string[]; limit?: number; start?: number },
+): Promise<{ tags: TagCount[]; hasMore: boolean }> {
+  const lib = resolveLibrary(libInput);
+  const limit = Math.min(Math.max(params.limit ?? 60, 1), 100);
+  const start = Math.max(params.start ?? 0, 0);
+  const endpoint = params.collectionKey ? `/collections/${params.collectionKey}/items/top/tags` : "/items/top/tags";
+  const { body } = await zoteroFetch(lib, endpoint, {
+    query: {
+      q: params.q?.trim(), qmode: "contains",
+      itemTag: (params.withTags ?? []).map(t => t.trim()).filter(Boolean),
+      sort: "numItems", direction: "desc", limit, start,
+    },
+  });
+  const raw = body as Array<{ tag: string; meta?: { type?: number; numItems?: number } }>;
+  // Zotero's count of all tags is not reliable in this order, so a full page is taken to mean there may be more
+  return { tags: mergeTags(raw), hasMore: raw.length === limit };
+}
+
 export async function searchItems(
   libInput: LibraryInput | undefined,
-  params: { q?: string; qmode?: "titleCreatorYear" | "everything"; itemType?: string; tag?: string | string[]; collectionKey?: string; limit?: number; start?: number; includeAttachments?: boolean; sort?: string },
+  params: { q?: string; qmode?: "titleCreatorYear" | "everything"; itemType?: string; tag?: string | string[]; collectionKey?: string; limit?: number; start?: number; includeAttachments?: boolean; sort?: string; direction?: "asc" | "desc" },
 ): Promise<{ items: SimpleItem[]; totalResults: number; hasMore: boolean }> {
   const lib = resolveLibrary(libInput);
   const limit = Math.min(Math.max(params.limit ?? 25, 1), 100);
   const start = Math.max(params.start ?? 0, 0);
-  const tagParam = Array.isArray(params.tag) ? params.tag.join(" && ") : params.tag;
+  // Several tags mean "has all of them": each is sent on its own
+  const tags = (Array.isArray(params.tag) ? params.tag : [params.tag ?? ""]).map(t => t.trim()).filter(Boolean);
+  const sort = SORT_KEYS.includes(params.sort as SortKey) ? (params.sort as SortKey) : "dateModified";
 
   // Exclude attachments by default to keep results useful
   let itemType = params.itemType;
@@ -260,10 +314,11 @@ export async function searchItems(
       q:        params.q,
       qmode:    params.qmode ?? "everything",
       itemType,
-      tag:      tagParam,
+      tag:      tags,
       limit,
       start,
-      sort:     params.sort ?? "dateModified",
+      sort,
+      direction: params.direction ?? defaultDirection(sort),
     },
   });
   const raw = body as ZoteroItemRaw[];
@@ -603,7 +658,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 // Tools that only read. The others add to the library; none deletes or overwrites.
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
-  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export",
+  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags",
 ]);
 
 /** Registers a tool from its fields, and tells the host whether it reads or writes. */
@@ -630,7 +685,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.5.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.6.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -654,7 +709,8 @@ export function createServer(): McpServer {
         "",
         "Core MCP tools available to call directly:",
         "  zotero_list_collections  — browse the folder tree",
-        "  zotero_search            — search items (optional collectionKey filter)",
+        "  zotero_search            — search items; filter by collection, item type and tags; sort",
+        "  zotero_list_tags         — the tags in use, most used first",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_fulltext      — extracted PDF text for an attachment",
         "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
@@ -695,20 +751,48 @@ export function createServer(): McpServer {
     server,
     "zotero_search",
     "Search Zotero items. Returns simplified metadata (title, creators, year, abstract, tags, DOI). " +
-    "Scope to a single collection by passing collectionKey. Excludes attachments by default.",
+    "Scope to a single collection by passing collectionKey. Excludes attachments by default. " +
+    "Can be narrowed by item type and by tags, and put in order by date, title, creator and more.",
     {
       query:         z.string().optional().describe("Quick-search terms (matches across title, creators, tags, abstract when qmode=everything)"),
       qmode:         z.enum(["titleCreatorYear", "everything"]).optional().describe("Search mode — 'everything' also searches tags and notes"),
       itemType:      z.string().optional().describe("Filter to one item type, e.g. 'journalArticle', 'book', 'thesis'"),
-      tag:           z.string().optional().describe("Filter by tag (exact match)"),
+      tag:           z.union([z.string(), z.array(z.string()).max(10)]).optional().describe("Filter by tag (exact name). A list means the item has all of them. Use zotero_list_tags to see the tags"),
+      sort:          z.enum(SORT_KEYS).optional().describe("Order by: dateModified (default), dateAdded, title, creator, date (of publication), itemType, publicationTitle"),
+      direction:     z.enum(["asc", "desc"]).optional().describe("Default: newest first for dates, A to Z otherwise"),
       collectionKey: z.string().optional().describe("Restrict to items in this collection"),
       limit:         z.number().int().min(1).max(100).optional().default(25),
       start:         z.number().int().min(0).optional().default(0),
       library:       LibrarySchema,
     },
-    async ({ query, qmode, itemType, tag, collectionKey, limit, start, library }) => {
+    async ({ query, qmode, itemType, tag, sort, direction, collectionKey, limit, start, library }) => {
       try {
-        const result = await searchItems(library, { q: query, qmode, itemType, tag, collectionKey, limit, start });
+        const result = await searchItems(library, { q: query, qmode, itemType, tag, sort, direction, collectionKey, limit, start });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── list_tags ────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_list_tags",
+    "List the tags used in a Zotero library or collection, the most used first, with how many items carry each. " +
+    "Use it to find the exact name of a tag before filtering zotero_search by it. " +
+    "numItems counts items in the library or collection; withTags narrows which tags are listed but does not change the counts.",
+    {
+      collectionKey: z.string().optional().describe("Only tags on items in this collection"),
+      query:         z.string().optional().describe("Only tags whose name contains this text"),
+      withTags:      z.array(z.string()).max(10).optional().describe("Only tags found on items that also have all of these tags"),
+      limit:         z.number().int().min(1).max(100).optional().default(60),
+      start:         z.number().int().min(0).optional().default(0),
+      library:       LibrarySchema,
+    },
+    async ({ collectionKey, query, withTags, limit, start, library }) => {
+      try {
+        const result = await listTags(library, { collectionKey, q: query, withTags, limit, start });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };

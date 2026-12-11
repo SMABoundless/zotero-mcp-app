@@ -12,6 +12,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_list_libraries` — list configured personal + group libraries
 
 **Write** (requires an API key with write permission)
+- `zotero_list_tags` — the tags in use in a library or collection, most used first
 - `zotero_cite` — formatted citations and a bibliography in any citation style (APA, Chicago, MLA, Vancouver, …), for chosen items or a whole collection; Zotero does the formatting
 - `zotero_export` — chosen items or a whole collection as RIS, BibTeX, BibLaTeX, CSL JSON or CSV; Zotero does the converting
 - `zotero_add_by_identifier` — add an item from its DOI, ISBN or PubMed ID; the details are looked up (DOI system and Crossref, PubMed, Open Library) and the item is not added twice
@@ -122,6 +123,10 @@ Each item with a DOI has a "Full text" link that sends the reader to a copy thro
 > "Open my Zotero library and show me the 'Dissertation — Lit Review' collection."
 > "Using the collection key `ABCD1234`, pull every item and group them by methodology."
 
+**Sort, filter and browse tags**
+> "Show me the books in my 'Thesis' collection tagged 'methods', newest first."
+> Claude calls `zotero_search` with `itemType`, `tag` and `sort`, and `zotero_list_tags` to find a tag's exact name. In the view, use "Sort", "Type" and "Tags" above the list, or click a tag on any item.
+
 **Cite your sources**
 > "Give me an APA reference list for the items in my 'Thesis' collection."
 > "How do I cite item `ABCD1234` in Chicago style?"
@@ -153,7 +158,7 @@ Each item with a DOI has a "Full text" link that sends the reader to a copy thro
 ## Checking your work
 
 ```bash
-npm test                          # 78 tests; none of them contacts Zotero or a lookup service
+npm test                          # 84 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
