@@ -1,6 +1,6 @@
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/express";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import type { NextFunction, Request, Response } from "express";
 import { accessSettings, isAllowed, presentedToken } from "./auth.js";
 import {
@@ -99,7 +99,7 @@ async function startStreamableHTTPServer(): Promise<void> {
   app.get("/api/item/:key", async (req: Request, res: Response) => {
     setCors(res);
     try {
-      const { item, children, raw } = await getItem(libParam(req), req.params.key, { withChildren: true });
+      const { item, children, raw } = await getItem(libParam(req), String(req.params.key), { withChildren: true });
       const notes = (children ?? []).filter(c => c.itemType === "note");
       const attachments = (children ?? []).filter(c => c.itemType === "attachment");
       res.json({ item, notes, attachments, raw: raw.data });
@@ -111,7 +111,7 @@ async function startStreamableHTTPServer(): Promise<void> {
   app.get("/api/fulltext/:key", async (req: Request, res: Response) => {
     setCors(res);
     try {
-      res.json(await getFullText(libParam(req), req.params.key));
+      res.json(await getFullText(libParam(req), String(req.params.key)));
     } catch (e) {
       res.status(500).json({ error: String(e) });
     }
@@ -120,7 +120,7 @@ async function startStreamableHTTPServer(): Promise<void> {
   // ── MCP endpoint ─────────────────────────────────────────────────────────────
   app.all("/mcp", async (req: Request, res: Response) => {
     const server    = createServer();
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       transport.close().catch(() => {});
       server.close().catch(() => {});

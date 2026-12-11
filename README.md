@@ -116,11 +116,12 @@ The server can read and change your library, so over HTTP it is closed by defaul
 
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
 - A failed tool call is marked as an error, so the model does not mistake it for a result.
+- Each tool tells the host whether it only reads or also writes. The three writing tools add to the library; none deletes or overwrites.
 
 ## Checking your work
 
 ```bash
-npm test                          # 24 tests; none of them contacts Zotero
+npm test                          # 32 tests; none of them contacts Zotero
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -128,7 +129,7 @@ On GitHub the same three commands run on every pull request, on Node 22 and 24, 
 
 The preview page shows the view with a made-up library, so layout and colours can be checked in a browser without Claude or a Zotero account. Add `#dark` to its address for the dark theme. Nothing is saved.
 
-The app uses version 1 of the MCP SDK and of the MCP Apps kit. Version 2 of the kit needs version 2 of the SDK and zod 4, so `package.json` holds both at version 1 until the app is moved across.
+The app uses version 2 of the MCP SDK (`@modelcontextprotocol/server`, `/node`, `/express`, and `/client` for the tests) and of the MCP Apps kit, with zod 4 and Express 5.
 
 ## Layout
 
@@ -145,7 +146,7 @@ zotero-mcp-app/
 ├── src/styles/app.css   # this app's layout and components
 ├── src/fonts/           # Inter, Fraunces and JetBrains Mono, with their licences
 ├── scripts/preview.ts   # the preview page
-├── test/                # contrast, helpers, server and access tests
+├── test/                # contrast, helpers, server, access and end-to-end tests
 ├── render.yaml
 └── .env.example
 ```

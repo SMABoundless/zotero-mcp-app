@@ -3,7 +3,7 @@ import {
   registerAppTool,
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -159,8 +159,10 @@ async function zoteroFetch(
     const text = await res.text().catch(() => "");
     throw new Error(`Zotero API ${res.status} ${res.statusText}: ${text.slice(0, 300)}`);
   }
+  // A successful change is answered with no content at all, whatever its headers say
+  const text = res.status === 204 ? "" : await res.text();
   const ct = res.headers.get("content-type") ?? "";
-  const body = ct.includes("json") ? await res.json() : await res.text();
+  const body = ct.includes("json") && text.trim() ? JSON.parse(text) : text;
   return { res, body };
 }
 
@@ -334,10 +336,39 @@ export async function addTags(libInput: LibraryInput | undefined, itemKey: strin
 const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
   .describe('Target library: "user" for personal library or a numeric group ID. Defaults to ZOTERO_DEFAULT_LIBRARY.');
 
+// ── Registering a tool ────────────────────────────────────────────────────────
+
+// Tools that only read. The others add to the library; none deletes or overwrites.
+const READ_ONLY_TOOLS = new Set([
+  "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
+  "zotero_get_template", "zotero_list_libraries",
+]);
+
+/** Registers a tool from its fields, and tells the host whether it reads or writes. */
+function addTool<Shape extends z.ZodRawShape>(
+  server: McpServer,
+  name: string,
+  description: string,
+  shape: Shape,
+  handler: (args: z.infer<z.ZodObject<Shape>>) => Promise<CallToolResult>,
+): void {
+  const readOnly = READ_ONLY_TOOLS.has(name);
+  server.registerTool(
+    name,
+    {
+      description,
+      inputSchema: z.object(shape),
+      // Every tool talks to zotero.org; the writing tools only ever add
+      annotations: { readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: true },
+    },
+    (args) => handler(args as z.infer<z.ZodObject<Shape>>),
+  );
+}
+
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.1.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.2.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -348,7 +379,8 @@ export function createServer(): McpServer {
       description:
         "Opens the Zotero Library interface for browsing collections, searching items, viewing notes and attachments, " +
         "and adding items. Use when the user wants to explore their Zotero library or work visually with a specific collection.",
-      inputSchema: {},
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: { ui: { resourceUri: RESOURCE_URI } },
     },
     async () => ({
@@ -371,7 +403,8 @@ export function createServer(): McpServer {
   );
 
   // ── list_collections ─────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_list_collections",
     "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side.",
     { library: LibrarySchema },
@@ -393,7 +426,8 @@ export function createServer(): McpServer {
   );
 
   // ── search ───────────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_search",
     "Search Zotero items. Returns simplified metadata (title, creators, year, abstract, tags, DOI). " +
     "Scope to a single collection by passing collectionKey. Excludes attachments by default.",
@@ -418,7 +452,8 @@ export function createServer(): McpServer {
   );
 
   // ── get_item ─────────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_get_item",
     "Fetch one Zotero item and optionally its children (notes + attachments). Useful for reading notes and the full abstract.",
     {
@@ -450,7 +485,8 @@ export function createServer(): McpServer {
   );
 
   // ── get_fulltext ─────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_get_fulltext",
     "Get the extracted full text of a Zotero attachment (PDF). Returns empty string if the attachment isn't indexed.",
     {
@@ -468,7 +504,8 @@ export function createServer(): McpServer {
   );
 
   // ── create_item ──────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_create_item",
     "Add a new item to the Zotero library. Provide itemType plus the fields dictionary — use zotero_get_template first if unsure which fields apply.",
     {
@@ -491,7 +528,7 @@ export function createServer(): McpServer {
       place:          z.string().optional(),
       tags:           z.array(z.string()).optional(),
       collections:    z.array(z.string()).optional().describe("Collection keys to file this item under"),
-      extraFields:    z.record(z.unknown()).optional().describe("Any other item fields the Zotero type supports (e.g. pages, volume, issue)"),
+      extraFields:    z.record(z.string(), z.unknown()).optional().describe("Any other item fields the Zotero type supports (e.g. pages, volume, issue)"),
       library:        LibrarySchema,
     },
     async (args) => {
@@ -528,7 +565,8 @@ export function createServer(): McpServer {
   );
 
   // ── add_note ─────────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_add_note",
     "Attach a child note (HTML body) to an existing Zotero item.",
     {
@@ -565,7 +603,8 @@ export function createServer(): McpServer {
   );
 
   // ── add_tags ─────────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_add_tags",
     "Add tags to an existing Zotero item (merges with existing tags — no duplicates).",
     {
@@ -584,7 +623,8 @@ export function createServer(): McpServer {
   );
 
   // ── get_template ─────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_get_template",
     "Get the blank field template for a Zotero item type — shows every valid field name so create_item can be called correctly.",
     { itemType: z.string().describe("e.g. 'journalArticle', 'book', 'thesis'") },
@@ -599,7 +639,8 @@ export function createServer(): McpServer {
   );
 
   // ── libraries ────────────────────────────────────────────────────────────────
-  server.tool(
+  addTool(
+    server,
     "zotero_list_libraries",
     "List the libraries this server has been configured to access (personal + groups).",
     {},
@@ -611,12 +652,20 @@ export function createServer(): McpServer {
   // ── UI resource ──────────────────────────────────────────────────────────────
   registerAppResource(
     server,
+    "Zotero Library view",
     RESOURCE_URI,
-    RESOURCE_URI,
-    { mimeType: RESOURCE_MIME_TYPE },
+    {},
     async () => {
       const html = await fs.readFile(path.join(DIST_DIR, "mcp-app.html"), "utf-8");
-      return { contents: [{ uri: RESOURCE_URI, mimeType: RESOURCE_MIME_TYPE, text: html }] };
+      return {
+        contents: [{
+          uri: RESOURCE_URI,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: html,
+          // The view runs in a sandboxed frame; this lets its copy buttons use the clipboard where the host allows
+          _meta: { ui: { permissions: { clipboardWrite: {} } } },
+        }],
+      };
     },
   );
 
