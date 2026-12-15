@@ -9,7 +9,8 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_search` — full-library or collection-scoped search, with tag/itemType filters
 - `zotero_get_item` — fetch one item with notes + attachments
 - `zotero_get_notes` — an item's notes in full, and the highlights, underlines and comments made on its PDFs in Zotero's reader, in reading order with their pages
-- `zotero_get_fulltext` — extracted PDF text (when Zotero has indexed the attachment)
+- `zotero_search_fulltext` — search inside the files (PDFs, web snapshots, EPUBs) and get the passages where the words occur, each with its place in the file's text; across the library, in one collection, or in chosen items
+- `zotero_get_fulltext` — the text Zotero has indexed for a file, whole or a part of it from a given place
 - `zotero_list_libraries` — list configured personal + group libraries
 - `zotero_status` — whether Zotero can be reached, whose key this is, every library the key can reach with what it may do there, and whether undo is recording; lists anything wrong with what to do about it
 
@@ -197,12 +198,20 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "Summarise my annotations across the items in 'Thesis › Chapter 2'."
 > Claude calls `zotero_get_notes` with the items' keys. Annotations come from Zotero's reader and reach the app once Zotero has synced them.
 
+**Find what a source says**
+> "Which of my PDFs mention 'soil organic matter', and what do they say about it?"
+> "Find the passage in the Field article where she defines carbon stock."
+> Claude calls `zotero_search_fulltext`, which returns the passages around the words, and `zotero_get_fulltext` to read more around one of them. Put a phrase in "quotes" to keep its words together.
+
 **Annotate with notes/tags**
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
 ## Notes
 
 - Full-text endpoints only return content if Zotero has run its indexer on the attachment — that happens automatically in the Zotero desktop/web clients.
+- Full-text search is a word search. Every word must be in the file, in any order, with capitals and accents ignored; it does not search by meaning. Use whole words: Zotero's index matches the start of a word only sometimes (`librar` found files with `library`, `libra` did not). Zotero's index says which files match, and the app reads each file's text to find where.
+- Zotero's index names at most 300 files for a word or phrase, however many have it, and a collection is searched from that same list. A search on a common word can therefore leave files out; the answer then has `mayBeIncomplete` and names the word. A search kept to chosen items (`itemKeys`, up to 25) does not use the index: the app reads those files and searches them itself, so it leaves none out.
+- A passage has no page number, because the text Zotero keeps has no page breaks: its `offset` is its place in that text. A file that Zotero matched by its name, or whose words are split across lines, is listed without passages and says why. A PDF with no text layer (a scan that was never run through OCR) cannot be found.
 - Annotations are read, never written. Drawings and image selections are listed without their picture. Each annotation and note carries a `zotero://` link that opens it in the Zotero program on a computer that has it. A page is given twice: `page` counts the file's pages from 1, and `pageLabel` is the number printed on the page.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
 - The app keeps to the pace Zotero asks of its clients: at most four requests at a time, and at most 50 items in one write. When Zotero asks it to wait (a `Backoff` header, or a `429` or `503` reply with `Retry-After`), it waits and sends the request again, up to three times and 20 seconds in all. If Zotero asks for longer than that, the tool stops and says how long to wait, and nothing more is sent until that time is up.
@@ -218,7 +227,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 145 tests; none of them contacts Zotero or a lookup service
+npm test                          # 161 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -243,6 +252,7 @@ zotero-mcp-app/
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
 ├── notes.ts             # notes and reader annotations as a tool returns them, and links into the Zotero program
+├── passages.ts          # finds where a search's words occur in a file's text, and cuts out the passages around them
 ├── mcp-app.html         # view entry (bundled by Vite into one file)
 ├── src/mcp-app.tsx      # the view (React)
 ├── src/lib.ts           # the view's pure helpers
