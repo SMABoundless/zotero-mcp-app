@@ -8,6 +8,7 @@ import { describeFullTextConfig, fullTextConfig } from "./full-text.js";
 import {
   changeLogFile,
   createServer,
+  collectionRows,
   listCollections,
   searchItems,
   getItem,
@@ -81,15 +82,8 @@ async function startStreamableHTTPServer(): Promise<void> {
   app.get("/api/collections", async (req: Request, res: Response) => {
     setCors(res);
     try {
-      const cols = await listCollections(libParam(req));
       res.json({
-        collections: cols.map(c => ({
-          key:              c.key,
-          name:             c.data.name,
-          parentCollection: c.data.parentCollection || null,
-          numItems:         c.meta?.numItems ?? 0,
-          numCollections:   c.meta?.numCollections ?? 0,
-        })),
+        collections: collectionRows(await listCollections(libParam(req))),
       });
     } catch (e) {
       res.status(500).json({ error: String(e) });

@@ -5,7 +5,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 ## Features
 
 **Read**
-- `zotero_list_collections` — browse the folder tree
+- `zotero_list_collections` — browse the folder tree; collections in Zotero's trash are left out
 - `zotero_search` — full-library or collection-scoped search, with tag/itemType filters
 - `zotero_get_item` — fetch one item with notes + attachments
 - `zotero_get_notes` — an item's notes in full, and the highlights, underlines and comments made on its PDFs in Zotero's reader, in reading order with their pages
@@ -24,6 +24,8 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_add_tags` — tag an existing item
 - `zotero_update_item` — change an item's fields and creators; reports each value before and after, and saves nothing if the item changed elsewhere in the meantime
 - `zotero_move_items` — add items to collections or take them out (taking out never deletes)
+- `zotero_add_collection` — create a collection, at the top level or inside another
+- `zotero_update_collection` — rename a collection, or move it inside another or to the top level; its items and subcollections stay in it
 - `zotero_remove_tags` — take tags off an item
 - `zotero_get_template` — the list of item types, or for one type the fields it takes with the names Zotero shows, the creator types it takes (the usual one first), and a blank item
 
@@ -119,6 +121,8 @@ Zotero's Web API has no undo, so the app keeps its own. Every tool that changes 
 | Tags added or removed | Takes off what was added, puts back what was removed; a tag Zotero made from the source's keywords stays that kind |
 | Items added to or taken out of collections (`zotero_move_items`) | Puts each item back where it was |
 | An item or note added (`zotero_create_item`, `zotero_add_by_identifier`, `zotero_add_note`) | Moves it to Zotero's trash, where it can be restored. Nothing is ever deleted for good |
+| A collection created (`zotero_add_collection`) | Moves the collection to Zotero's trash; any items put in it since stay in the library |
+| A collection renamed or moved (`zotero_update_collection`) | Puts its earlier name and place back. If the collection it was in is gone, it is left where it is |
 | An undo | Puts the change back: give the undo's own `changeId` |
 
 - With no `changeId`, `zotero_undo` reverses the most recent change still in effect. Calling it again goes one change further back.
@@ -215,6 +219,11 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "Show me that article in Zotero." / "Open its PDF at page 12." / "Open the PDF where I highlighted the definition."
 > Claude calls `zotero_select` or `zotero_open`, and Zotero comes to the front with the item selected or the file open. In the view, an item has "Show in Zotero", a file has "Open in Zotero", and each annotation has "Open here in Zotero".
 
+**Organise collections**
+> "Make a collection called 'Chapter 3' inside 'Thesis' and put these five items in it."
+> "Rename 'Misc' to 'To sort', and move it under 'Archive'."
+> Claude calls `zotero_add_collection` or `zotero_update_collection`, then `zotero_move_items` for the items. Each answers with a `changeId`, so "undo that" puts it back.
+
 **Annotate with notes/tags**
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
@@ -240,7 +249,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 180 tests; none of them contacts Zotero or a lookup service
+npm test                          # 192 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 

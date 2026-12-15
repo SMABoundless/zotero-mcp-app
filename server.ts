@@ -8,7 +8,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
-import { appendChange, changeLogPath, checkWritable, describeSteps, lastUndoable, newChangeId, planUndo, readChanges, statuses, type Change, type ChangeStatus, type Step, type TagRef } from "./changes.js";
+import { appendChange, changeLogPath, checkWritable, describeSteps, lastUndoable, newChangeId, onCollection, planUndo, readChanges, statuses, type Change, type ChangeStatus, type Step, type TagRef } from "./changes.js";
 import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
@@ -26,7 +26,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.15.0";
+export const APP_VERSION = "1.16.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -122,10 +122,11 @@ export function defaultLibraryId(): string {
 export type LibraryInput = "user" | string; // "user" or group ID
 interface LibrarySpec { type: "user" | "group"; id: string; }
 
-interface ZoteroCollection {
+export interface ZoteroCollection {
   key: string;
   version: number;
-  data: { key: string; name: string; parentCollection: string | false; };
+  /** `deleted` is true on a collection in the trash; Zotero lists those among the others */
+  data: { key: string; name: string; parentCollection: string | false; relations?: Record<string, unknown>; deleted?: boolean; };
   meta?: { numItems?: number; numCollections?: number; };
 }
 
@@ -516,7 +517,7 @@ export async function listChanges(input: { limit?: number; itemKey?: string } = 
     });
   }
   const said: string[] = [];
-  if (wanted.length === 0) said.push(itemKey ? `No recorded change touched item ${itemKey}.` : "No changes have been recorded yet.");
+  if (wanted.length === 0) said.push(itemKey ? `No recorded change touched the item or collection ${itemKey}.` : "No changes have been recorded yet.");
   if (unreadable > 0) said.push(`${unreadable} ${unreadable === 1 ? "line" : "lines"} of the change log could not be read and ${unreadable === 1 ? "was" : "were"} left out.`);
   return { ok: true, changes: lines, total: wanted.length, covers: COVERS, ...(said.length > 0 ? { message: said.join(" ") } : {}) };
 }
@@ -567,15 +568,20 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
     return { ok: false, ...none, undid, message: `This change has already been undone${by ? ` (by ${by.id})` : ""}. To put it back, undo that undo by giving its changeId.` };
   }
 
-  // The items as they are now, the trash included: an item this app added may have been moved there since
-  const keys = [...new Set(target.steps.map(s => s.itemKey))];
-  const items = new Map<string, ZoteroItemRaw>();
-  for (const chunk of inBatches(keys)) {
+  // What the change touched, as it is now, the trash included: something this app added may have been moved there since
+  const targets = [...new Map(target.steps.map(s => [`${onCollection(s) ? "collection" : "item"} ${s.itemKey}`, { id: `${onCollection(s) ? "collection" : "item"} ${s.itemKey}`, key: s.itemKey, collection: onCollection(s) }])).values()];
+  const current = new Map<string, { version: number; data: Record<string, unknown> }>();
+  for (const chunk of inBatches(targets.filter(t => !t.collection).map(t => t.key))) {
     const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: chunk.join(","), includeTrashed: 1, limit: 50 } });
-    for (const raw of body as ZoteroItemRaw[]) items.set(raw.key, raw);
+    for (const raw of body as ZoteroItemRaw[]) current.set(`item ${raw.key}`, raw);
   }
-  // An item can only be put back in a collection that is still there
-  const putBackIn = [...new Set(target.steps.flatMap(s => (s.kind === "collections" ? s.removed : [])))];
+  for (const chunk of inBatches(targets.filter(t => t.collection).map(t => t.key))) {
+    const { body } = await zoteroFetch(lib, "/collections", { query: { collectionKey: chunk.join(","), limit: 100 } });
+    for (const raw of body as ZoteroCollection[]) current.set(`collection ${raw.key}`, raw);
+  }
+  // An item can only be put back in a collection that is still there, and so can a collection
+  const putBackIn = [...new Set(target.steps.flatMap(s => (s.kind === "collections" ? s.removed
+    : s.kind === "fields" && onCollection(s) ? s.changes.filter(c => c.field === "parentCollection" && typeof c.from === "string" && c.from).map(c => c.from as string) : [])))];
   let collections: Set<string> | null = null;
   if (putBackIn.length > 0) {
     collections = new Set();
@@ -587,16 +593,18 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
 
   const unchanged: string[] = [];
   const not_undone: UndoResult["not_undone"] = [];
-  const writes: Array<Record<string, unknown> & { key: string; version: number }> = [];
+  type Write = Record<string, unknown> & { key: string; version: number };
+  const writes: Array<{ id: string; what: "item" | "collection"; body: Write }> = [];
   const doneFor = new Map<string, Step[]>();
-  for (const key of keys) {
-    const raw = items.get(key);
-    if (!raw) { not_undone.push({ itemKey: key, what: "item", reason: "it is no longer in the library" }); continue; }
-    // The last thing done to an item is the first put back
+  for (const { id, key, collection } of targets) {
+    const what = collection ? "collection" : "item";
+    const raw = current.get(id);
+    if (!raw) { not_undone.push({ itemKey: key, what, reason: "it is no longer in the library" }); continue; }
+    // The last thing done to it is the first put back
     let data: Record<string, unknown> = { ...raw.data };
     const patch: Record<string, unknown> = {};
     const done: Step[] = [];
-    for (const step of target.steps.filter(s => s.itemKey === key).reverse()) {
+    for (const step of target.steps.filter(s => s.itemKey === key && onCollection(s) === collection).reverse()) {
       const plan = planUndo(step, data, collections);
       Object.assign(patch, plan.patch);
       data = { ...data, ...plan.patch };
@@ -604,9 +612,12 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
       unchanged.push(...plan.already.map(a => `${key}: ${a}`));
       not_undone.push(...plan.skipped.map(sk => ({ itemKey: key, ...sk })));
     }
-    if (done.length > 0) { writes.push({ key, version: raw.version, ...patch }); doneFor.set(key, done); }
+    if (done.length === 0) continue;
+    // A collection is sent whole (it has only a name, a place and its relations), so nothing depends on what Zotero does with a part left out
+    writes.push({ id, what, body: collection ? { key, version: raw.version, ...collectionBody(raw.data as ZoteroCollection["data"]), ...patch } : { key, version: raw.version, ...patch } });
+    doneFor.set(id, done);
   }
-  const planned = (): Step[] => keys.flatMap(k => doneFor.get(k) ?? []);
+  const planned = (): Step[] => targets.flatMap(t => doneFor.get(t.id) ?? []);
   const notUndoneText = (): string => not_undone.map(n => `${n.itemKey} ${n.what}: ${n.reason}`).join("; ");
 
   if (input.preview) {
@@ -620,15 +631,17 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
 
   if (writes.length > 0) {
     await requireChangeLog();
-    for (const chunk of inBatches(writes)) {
-      // Each item carries the version it was just read at, so an edit made at the same moment is refused, not overwritten
-      const { body: answer } = await zoteroFetch(lib, "/items", { method: "POST", body: chunk });
-      const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
-      for (const [index, why] of Object.entries(refused)) {
-        const key = chunk[Number(index)]?.key;
-        if (!key) continue;
-        doneFor.delete(key);
-        not_undone.push({ itemKey: key, what: "item", reason: why.code === 412 ? "it was changed somewhere else at the same moment; try the undo again" : why.message ?? "Zotero refused the change" });
+    for (const what of ["item", "collection"] as const) {
+      for (const chunk of inBatches(writes.filter(w => w.what === what))) {
+        // Each carries the version it was just read at, so an edit made at the same moment is refused, not overwritten
+        const { body: answer } = await zoteroFetch(lib, what === "item" ? "/items" : "/collections", { method: "POST", body: chunk.map(w => w.body) });
+        const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
+        for (const [index, why] of Object.entries(refused)) {
+          const write = chunk[Number(index)];
+          if (!write) continue;
+          doneFor.delete(write.id);
+          not_undone.push({ itemKey: write.body.key, what, reason: why.code === 412 ? "it was changed somewhere else at the same moment; try the undo again" : why.message ?? "Zotero refused the change" });
+        }
       }
     }
   }
@@ -641,12 +654,14 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
   }
   // With nothing left to reverse the change is still marked undone, so the next undo moves on to the one before it
   const recorded = await recordChange(lib, "zotero_undo", undoSummary(target.summary), steps, { undoes: target.id, partial });
-  const trashed = steps.filter(s => s.kind === "trashed").length;
+  const trashed = steps.filter(s => s.kind === "trashed" && !onCollection(s)).length;
+  const trashedCollections = steps.filter(s => s.kind === "trashed" && onCollection(s)).length;
   const said = [
     steps.length === 0 ? `Nothing needed changing: everything “${target.summary}” did is already as it was before. It is now marked as undone.`
       // "Undid: …" for a change, "Redid: …" when it was an undo that was reversed
       : partial ? `Partly undone: “${target.summary}”.` : `${undoSummary(target.summary)}.`,
     trashed > 0 ? `${trashed === 1 ? "The item is" : `${trashed} items are`} now in Zotero's trash, and can be restored from there.` : "",
+    trashedCollections > 0 ? `${trashedCollections === 1 ? "The collection is" : `${trashedCollections} collections are`} now in Zotero's trash, and can be restored from there; the items that were in ${trashedCollections === 1 ? "it" : "them"} stay in the library.` : "",
     partial ? `Not undone: ${notUndoneText()}.` : "",
     recorded.changeId ? `To put the change back, undo this undo (changeId ${recorded.changeId}).` : "",
   ];
@@ -655,7 +670,12 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
 
 // ── Public API helpers (callable from main.ts + UI) ───────────────────────────
 
-export async function listCollections(libInput?: LibraryInput): Promise<ZoteroCollection[]> {
+/**
+ * The collections of a library. Zotero lists the ones in its trash among the
+ * others, marked `deleted`; they are left out here, as they are in Zotero's
+ * own window, unless `trashed` asks for them instead.
+ */
+export async function listCollections(libInput?: LibraryInput, which: { trashed?: boolean } = {}): Promise<ZoteroCollection[]> {
   const lib = resolveLibrary(libInput);
   const all: ZoteroCollection[] = [];
   let start = 0;
@@ -666,7 +686,140 @@ export async function listCollections(libInput?: LibraryInput): Promise<ZoteroCo
     if (batch.length < 100) break;
     start += batch.length;
   }
-  return all;
+  // A collection inside one that is in the trash is in the trash with it, whether or not it carries the mark itself
+  const byKey = new Map(all.map(c => [c.key, c]));
+  const inTrash = (c: ZoteroCollection): boolean => {
+    for (let at: ZoteroCollection | undefined = c, depth = 0; at && depth < 50; depth++) {
+      if (at.data.deleted) return true;
+      at = at.data.parentCollection ? byKey.get(at.data.parentCollection) : undefined;
+    }
+    return false;
+  };
+  return all.filter(c => inTrash(c) === Boolean(which.trashed));
+}
+
+export interface CollectionRow { key: string; name: string; parentCollection: string | null; numItems: number; numCollections: number }
+
+/** Collections as the tools and the view list them. Subcollections are counted from the list itself: Zotero's own count includes those in the trash. */
+export function collectionRows(cols: ZoteroCollection[]): CollectionRow[] {
+  const inside = new Map<string, number>();
+  for (const c of cols) if (c.data.parentCollection) inside.set(c.data.parentCollection, (inside.get(c.data.parentCollection) ?? 0) + 1);
+  return cols.map(c => ({ key: c.key, name: c.data.name, parentCollection: c.data.parentCollection || null, numItems: c.meta?.numItems ?? 0, numCollections: inside.get(c.key) ?? 0 }));
+}
+
+// ── Changing collections ──────────────────────────────────────────────────────
+
+/** A collection as it is sent to Zotero: all of what can be set on one, so a write never depends on what Zotero does with a part left out. */
+function collectionBody(data: ZoteroCollection["data"]): Record<string, unknown> {
+  return { name: data.name, parentCollection: data.parentCollection || false, ...(data.relations ? { relations: data.relations } : {}), ...(data.deleted ? { deleted: true } : {}) };
+}
+
+/** One collection by its key, the trash included; nothing when the library has none by that key. */
+async function oneCollection(lib: LibrarySpec, key: string): Promise<ZoteroCollection | undefined> {
+  if (!isKey(key)) return undefined;
+  try {
+    return (await zoteroFetch(lib, `/collections/${key}`)).body as ZoteroCollection;
+  } catch (e) {
+    if (String(e).includes("404")) return undefined;
+    throw e;
+  }
+}
+
+const MAX_COLLECTION_NAME = 255;
+
+export interface CollectionResult extends Recorded {
+  ok: boolean;
+  message: string;
+  key?: string;
+  name?: string;
+  /** The collection it is inside, or null at the top level */
+  parentCollection?: string | null;
+  /** For an update: what changed, with the values before and after */
+  changed?: { field: "name" | "parentCollection"; from: string | null; to: string | null }[];
+  /** Shows the collection in the Zotero program, on a computer that has it */
+  link?: string;
+}
+
+/** Why a collection cannot be put inside `parentKey`, or nothing when it can. `movingKey` is the collection being moved, when there is one. */
+async function parentProblem(lib: LibrarySpec, parentKey: string, movingKey?: string): Promise<string | undefined> {
+  if (parentKey === movingKey) return "A collection cannot be put inside itself.";
+  const parent = await oneCollection(lib, parentKey);
+  if (!parent) return `No collection has the key ${parentKey} in this library. zotero_list_collections gives the keys.`;
+  if (parent.data.deleted) return `The collection ${named(parent.data.name)} is in the trash, so nothing can be put inside it.`;
+  // Walking up from the new parent must not come back to the collection being moved
+  let above = parent.data.parentCollection;
+  for (let depth = 0; movingKey && above && depth < 50; depth++) {
+    if (above === movingKey) return `${named(parent.data.name)} is inside the collection being moved, and a collection cannot be put inside one of its own subcollections.`;
+    above = (await oneCollection(lib, above))?.data.parentCollection ?? false;
+  }
+  return undefined;
+}
+
+/** What Zotero answered to one collection written, as the app needs it. */
+function collectionAnswer(answer: unknown): { saved?: ZoteroCollection; refused?: { code?: number; message?: string } } {
+  const a = answer as { successful?: Record<string, ZoteroCollection>; failed?: Record<string, { code?: number; message?: string }> } | null;
+  return { saved: a?.successful?.["0"], refused: a?.failed?.["0"] };
+}
+
+/** Creates a collection, at the top level or inside another. Recorded, and reversed by moving it to the trash. */
+export async function addCollection(libInput: LibraryInput | undefined, input: { name: string; parentCollection?: string }): Promise<CollectionResult> {
+  const name = input.name.trim();
+  const parentKey = input.parentCollection?.trim() ?? "";
+  if (!name) return { ok: false, message: "Give the new collection a name." };
+  if (name.length > MAX_COLLECTION_NAME) return { ok: false, message: `A collection's name can have at most ${MAX_COLLECTION_NAME} characters; this one has ${name.length}.` };
+  const lib = resolveLibrary(libInput);
+  if (parentKey) {
+    const problem = await parentProblem(lib, parentKey);
+    if (problem) return { ok: false, message: problem };
+  }
+  await requireChangeLog();
+  const { saved, refused } = collectionAnswer((await zoteroFetch(lib, "/collections", { method: "POST", body: [{ name, parentCollection: parentKey || false }] })).body);
+  if (!saved) return { ok: false, message: `Zotero did not create the collection: ${refused?.message ?? "it gave no reason"}.` };
+  const recorded = await recordChange(lib, "zotero_add_collection", `Created the collection ${named(name)}${parentKey ? ` inside ${parentKey}` : ""}`, [{ kind: "created", object: "collection", itemKey: saved.key, title: name }]);
+  return {
+    ok: true, key: saved.key, name, parentCollection: parentKey || null, link: collectionLink(lib, saved.key), ...recorded,
+    message: `Created the collection ${named(name)}${parentKey ? ` inside ${parentKey}` : " at the top level"}. It is empty: zotero_move_items puts items in it.${recorded.not_recorded ? ` ${recorded.not_recorded}` : ""}`,
+  };
+}
+
+/** Renames a collection, moves it inside another or to the top level, or both. Guarded by the collection's version, recorded, and reversible. */
+export async function updateCollection(libInput: LibraryInput | undefined, input: { collectionKey: string; name?: string; parentCollection?: string | null }): Promise<CollectionResult> {
+  const key = input.collectionKey.trim();
+  const lib = resolveLibrary(libInput);
+  const collection = await oneCollection(lib, key);
+  if (!collection) return { ok: false, message: `No collection has the key ${key} in this library. zotero_list_collections gives the keys.` };
+  const was = { name: collection.data.name, parent: collection.data.parentCollection || null };
+  const shown = { key, name: was.name, parentCollection: was.parent, link: collectionLink(lib, key) };
+  if (collection.data.deleted) return { ok: false, ...shown, message: `The collection ${named(was.name)} is in the trash. Restore it before changing it.` };
+  if (input.name === undefined && input.parentCollection === undefined) return { ok: false, ...shown, message: "Say what to change: name to rename the collection, parentCollection to move it (null for the top level)." };
+
+  const name = input.name === undefined ? was.name : input.name.trim();
+  if (!name) return { ok: false, ...shown, message: "A collection must have a name." };
+  if (name.length > MAX_COLLECTION_NAME) return { ok: false, ...shown, message: `A collection's name can have at most ${MAX_COLLECTION_NAME} characters; this one has ${name.length}.` };
+  const parent = input.parentCollection === undefined ? was.parent : input.parentCollection?.trim() || null;
+  const changed: NonNullable<CollectionResult["changed"]> = [];
+  if (name !== was.name) changed.push({ field: "name", from: was.name, to: name });
+  if (parent !== was.parent) changed.push({ field: "parentCollection", from: was.parent, to: parent });
+  if (changed.length === 0) return { ok: true, ...shown, changed, message: `Nothing needed changing: the collection ${named(was.name)} is already so.` };
+  if (parent && parent !== was.parent) {
+    const problem = await parentProblem(lib, parent, key);
+    if (problem) return { ok: false, ...shown, message: problem };
+  }
+
+  await requireChangeLog();
+  const body = [{ key, version: collection.version, ...collectionBody(collection.data), name, parentCollection: parent || false }];
+  const { saved, refused } = collectionAnswer((await zoteroFetch(lib, "/collections", { method: "POST", body })).body);
+  if (!saved) {
+    return { ok: false, ...shown, message: refused?.code === 412 ? "This collection was changed somewhere else since it was read, so nothing was saved. Try again."
+      : `Zotero did not change the collection: ${refused?.message ?? "it gave no reason"}.` };
+  }
+  const moved = changed.some(c => c.field === "parentCollection");
+  const renamed = changed.some(c => c.field === "name");
+  const did = [renamed ? `Renamed the collection ${named(was.name)} to ${named(name)}` : "", moved ? `${renamed ? "and moved it" : `Moved the collection ${named(was.name)}`} ${parent ? `inside ${parent}` : "to the top level"}` : ""].filter(Boolean).join(" ");
+  // Zotero stores the top level as false; the record keeps the values as stored, so that undo can compare them
+  const stored = (c: (typeof changed)[number]) => ({ field: c.field, from: c.field === "parentCollection" ? c.from ?? false : c.from, to: c.field === "parentCollection" ? c.to ?? false : c.to });
+  const recorded = await recordChange(lib, "zotero_update_collection", did, [{ kind: "fields", object: "collection", itemKey: key, title: was.name, changes: changed.map(stored) }]);
+  return { ok: true, key, name, parentCollection: parent, changed, link: shown.link, ...recorded, message: `${did}. Its items and subcollections stay in it.${recorded.not_recorded ? ` ${recorded.not_recorded}` : ""}` };
 }
 
 /** What a list of items can be put in order by */
@@ -1638,6 +1791,8 @@ export async function moveItems(
     const known = new Set((body as ZoteroCollection[]).map(c => c.key));
     const unknown = addTo.filter(k => !known.has(k));
     if (unknown.length > 0) return { ok: false, ...none, message: `No collection has the key ${unknown.join(", ")}. Use zotero_list_collections to find the key.` };
+    const inTrash = (body as ZoteroCollection[]).filter(c => c.data.deleted).map(c => c.key);
+    if (inTrash.length > 0) return { ok: false, ...none, message: `The collection ${inTrash.join(", ")} is in the trash, so items cannot be added to it.` };
   }
 
   const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: keys.join(","), limit: 100 } });
@@ -1747,7 +1902,7 @@ const READ_ONLY_TOOLS = new Set([
   "zotero_get_notes", "zotero_search_fulltext",
 ]);
 
-const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo"]);
+const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection"]);
 
 // Tools that change nothing in the library but do something on the user's screen: they show an
 // item or open a file in the Zotero program. They are not marked as only reading, so that a host
@@ -1838,6 +1993,8 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         "  zotero_remove_tags       — take tags off an item",
         "  zotero_update_item       — change an item's fields (title, authors, date, ...)",
         "  zotero_move_items        — add items to collections, or take them out",
+        "  zotero_add_collection    — create a collection, at the top level or inside another",
+        "  zotero_update_collection — rename a collection, or move it inside another or to the top level",
         "  zotero_list_changes      — the changes this app has made, newest first, each with its changeId",
         "  zotero_undo              — reverse a change this app made (the latest, or one by changeId)",
       ].join("\n") }],
@@ -1867,19 +2024,12 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     server,
     "zotero_list_collections",
     "List Zotero collections",
-    "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side.",
+    "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side. Collections in Zotero's trash are left out.",
     { library: LibrarySchema },
     async ({ library }) => {
       try {
-        const cols = await listCollections(library);
-        const simplified = cols.map(c => ({
-          key:              c.key,
-          name:             c.data.name,
-          parentCollection: c.data.parentCollection || null,
-          numItems:         c.meta?.numItems ?? 0,
-          numCollections:   c.meta?.numCollections ?? 0,
-        }));
-        return { content: [{ type: "text" as const, text: JSON.stringify({ collections: simplified }) }] };
+        const collections = collectionRows(await listCollections(library));
+        return { content: [{ type: "text" as const, text: JSON.stringify({ collections }) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
       }
@@ -2295,17 +2445,64 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     },
   );
 
+  // ── add_collection, update_collection ────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_add_collection",
+    "Add a Zotero collection",
+    "Create a collection, at the top level or inside another collection. It starts empty: zotero_move_items puts items in it. " +
+    "Zotero allows two collections with the same name, so look at zotero_list_collections first if one may already exist. " +
+    "The answer has the new collection's key and a changeId; zotero_undo moves the collection to Zotero's trash.",
+    {
+      name:             z.string().min(1).max(255).describe("The collection's name"),
+      parentCollection: z.string().optional().describe("Key of the collection to create it inside. Leave out for the top level"),
+      library:          LibrarySchema,
+    },
+    async ({ name, parentCollection, library }) => {
+      try {
+        const result = await addCollection(library, { name, parentCollection });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  addTool(
+    server,
+    "zotero_update_collection",
+    "Update a Zotero collection",
+    "Rename a collection, move it inside another collection or to the top level, or both. Its items and subcollections stay in it and move with it. " +
+    "The answer says what changed, with the values before and after, and has a changeId for zotero_undo. " +
+    "Nothing is saved if the collection was changed somewhere else in the meantime, or if the move would put a collection inside itself or one of its own subcollections. " +
+    "Say what will change and get the user's go-ahead first, unless they asked for exactly this.",
+    {
+      collectionKey:    z.string().describe("Key of the collection to change"),
+      name:             z.string().min(1).max(255).optional().describe("Its new name. Leave out to keep the name"),
+      parentCollection: z.string().nullable().optional().describe("Key of the collection to move it inside, or null for the top level. Leave out to leave it where it is"),
+      library:          LibrarySchema,
+    },
+    async ({ collectionKey, name, parentCollection, library }) => {
+      try {
+        const result = await updateCollection(library, { collectionKey, name, parentCollection });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
   // ── list_changes ─────────────────────────────────────────────────────────────
   addTool(
     server,
     "zotero_list_changes",
     "List this app's changes to Zotero",
-    "List the changes this app has made to Zotero libraries, the newest first: what each did, to which items, with values before and after, " +
+    "List the changes this app has made to Zotero libraries, the newest first: what each did, to which items or collections, with values before and after, " +
     "whether it is still in effect, and the changeId that zotero_undo takes. " +
     "Only changes made through this app on this computer are recorded: changes made in Zotero itself, or by this app running somewhere else, are not. " +
     "Reads the app's own record; nothing is asked of Zotero.",
     {
-      itemKey: z.string().optional().describe("Only changes that touched this item"),
+      itemKey: z.string().optional().describe("Only changes that touched this item, or the collection with this key"),
       limit:   z.number().int().min(1).max(100).optional().default(20),
     },
     async ({ itemKey, limit }) => {
@@ -2323,8 +2520,8 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     server,
     "zotero_undo",
     "Undo a change to Zotero",
-    "Reverse a change this app made to a Zotero library. Fields, tags and collections are put back as they were; an item this app added is moved to Zotero's trash " +
-    "(never deleted: it can be restored from the trash in Zotero). With no changeId, reverses the most recent change that is still in effect; call it again to go one further back. " +
+    "Reverse a change this app made to a Zotero library. Fields, tags and collections are put back as they were, and so are a collection's name and place; " +
+    "an item or a collection this app added is moved to Zotero's trash (never deleted: it can be restored from the trash in Zotero). With no changeId, reverses the most recent change that is still in effect; call it again to go one further back. " +
     "Only what the change itself did is reversed, and only where the item is still as the change left it: anything edited since is left alone and reported in `not_undone`. " +
     "The undo is recorded as a change too, so it can itself be undone, which puts the change back: give the undo's changeId. " +
     "Covers only changes made through this app on this computer (see zotero_list_changes), not changes made in Zotero itself. " +
