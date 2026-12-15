@@ -29,6 +29,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_add_collection` — create a collection, at the top level or inside another
 - `zotero_update_collection` — rename a collection, or move it inside another or to the top level; its items and subcollections stay in it
 - `zotero_remove_tags` — take tags off an item
+- `zotero_rename_tags` — rename a tag across the library, or merge several into one; `preview` says what would change without changing anything
 - `zotero_trash` — move items, collections or both to Zotero's trash; a collection goes with its subcollections, and its items stay in the library. Nothing is deleted
 - `zotero_restore_from_trash` — bring items and collections back from the trash
 - `zotero_get_template` — the list of item types, or for one type the fields it takes with the names Zotero shows, the creator types it takes (the usual one first), and a blank item
@@ -129,6 +130,7 @@ Zotero's Web API has no undo, so the app keeps its own. Every tool that changes 
 | A collection renamed or moved (`zotero_update_collection`) | Puts its earlier name and place back. If the collection it was in is gone, it is left where it is |
 | Items or collections moved to the trash (`zotero_trash`) | Restores exactly the ones that change moved, and nothing that was in the trash before |
 | Items or collections restored (`zotero_restore_from_trash`) | Moves the same ones to the trash again |
+| Tags renamed or merged (`zotero_rename_tags`) | Gives each item the call changed its old tags back, and takes the new name off where the item did not have it before |
 | A note added to or replaced (`zotero_edit_note`) | Puts the earlier text back, unless the note was edited again since |
 | An undo | Puts the change back: give the undo's own `changeId` |
 
@@ -236,6 +238,10 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "What is in my Zotero trash?" / "Restore the article about river deltas from the trash."
 > Claude calls `zotero_trash` or `zotero_restore_from_trash`, and `zotero_search` with `inTrash` to see what is there. Each change answers with a `changeId`, so "undo that" reverses it.
 
+**Tidy tags**
+> "Rename the tag 'methods' to 'research methods'." / "Merge 'Methods', 'methods' and 'methodology' into 'methodology'."
+> Claude calls `zotero_rename_tags` with `preview` first and tells you how many items would change, then, on your go-ahead, without it. "Undo that" puts the old tags back.
+
 **Find duplicates**
 > "Do I have duplicates in my library?" / "Show me the next twenty sets."
 > Claude calls `zotero_list_duplicates`. The first call reads the whole library and can take most of a minute in a large one; if it is not done in 40 seconds the answer says how far it has come, and asking again gives the sets.
@@ -252,6 +258,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - Zotero's index names at most 300 files for a word or phrase, however many have it, and a collection is searched from that same list. A search on a common word can therefore leave files out; the answer then has `mayBeIncomplete` and names the word. A search kept to chosen items (`itemKeys`, up to 25) does not use the index: the app reads those files and searches them itself, so it leaves none out.
 - A passage has no page number, because the text Zotero keeps has no page breaks: its `offset` is its place in that text. A file that Zotero matched by its name, or whose words are split across lines, is listed without passages and says why. A PDF with no text layer (a scan that was never run through OCR) cannot be found.
 - `zotero_select` and `zotero_open` change nothing in the library. They hand a `zotero://` link to the Zotero program with the Mac's `open` command, which works when a desktop app starts the server (`--stdio`) on a Mac that has Zotero; Zotero is started if it is not running. Run over HTTP, or on another system, the server opens nothing: the tools answer with the link instead, which does the same when followed on a computer with Zotero. Only links the app builds itself, from keys it has first looked up in the library, are opened. Zotero does not answer back, so the tools cannot confirm what its window shows, and an item that has not yet synced to that computer cannot be shown.
+- `zotero_rename_tags` changes many items at once. Zotero's Web API cannot rename a tag, so every item that carries it is given the new name in its place, 50 items a request, each at the version it was read at. Names are exact, capitals included; Zotero's own tag filter ignores capitals, so the app reads the items and compares the names itself. Notes, files and items in the trash are changed too, as they are when a tag is renamed in Zotero. A tag Zotero made from a source's keywords stays that kind under its new name. One call changes at most 500 items and, after its first request, starts no new one once 40 seconds have passed; the answer then says there are more, and calling again takes up the rest. Each call is one change to undo. A tag's colour belongs to its name in Zotero's settings and does not follow: the answer says so when a renamed tag has one.
 - `zotero_list_duplicates` only reads. Zotero's Web API has no duplicate search, so the app reads the library's top-level items (100 a request) and compares them itself, by the rules of the Duplicate Items view in the Zotero program: the same DOI; the same ISBN on books, an ISBN-10 and its ISBN-13 counting as the same; or the same title, with capitals, accents and punctuation set aside, unless the DOIs differ, the ISBNs differ, the years are more than one apart, or the items share no author (family name and first initial). One difference: a DOI written as a link or with `doi:` in front is recognised here. Notes, files and items in the trash are left out. What was read is kept in memory while the server runs, per library, so later calls ask Zotero only for what changed since; `rescan` reads everything again. A set is a suggestion to check, not a verdict: a preprint and its published article can share a title and authors. The app does not merge items. Moving one of a set to the trash takes its notes and files with it, whereas merging in Zotero keeps them.
 - A note cannot be changed while the item it belongs to is in the trash.
 - `zotero_edit_note` writes a note only if it is still at the version it was read at. To replace a note it must be given that version, from `zotero_get_notes`; to add to the end, the version is optional. Added text goes inside the wrapper that Zotero's note editor puts around a note, and a replacement keeps that wrapper. A replacement that would leave out an image the note holds is refused: Zotero's program erases for good an image its note no longer shows, and undo could not bring it back. A replacement that leaves out citations or highlights goes through and says so, because undo restores them with the earlier text. Zotero takes notes of up to 500,000 characters. Undo compares the note's text exactly, so a note edited again since, even slightly, is left as it is and reported.
@@ -265,14 +272,14 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
 - A failed tool call is marked as an error, so the model does not mistake it for a result.
 - Each tool tells the host whether it only reads or also writes, and whether it alters what is already there. None deletes: `zotero_trash`, and undoing an addition, move things to Zotero's trash.
-- Each tool has a title, which is what you see when Claude asks to use it. A title that begins with Add, Update, Move, Remove, Restore or Undo changes the library; the others (List, Search, Get, Read, Format, Export, Check, View) only read.
+- Each tool has a title, which is what you see when Claude asks to use it. A title that begins with Add, Update, Move, Remove, Rename, Restore or Undo changes the library; the others (List, Search, Get, Read, Format, Export, Check, View) only read.
 - Rules that hold for every tool (which library a tool works on, asking before overwriting, undo, what to do when Zotero asks the app to wait) are sent once, as the server's instructions, when it connects.
 - `zotero_status` reaches every group your key can see, not only those in `ZOTERO_GROUP_IDS`: any of them can be used by passing its ID as `library`. `ZOTERO_GROUP_IDS` decides which appear in the view.
 
 ## Checking your work
 
 ```bash
-npm test                          # 234 tests; none of them contacts Zotero or a lookup service
+npm test                          # 245 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
