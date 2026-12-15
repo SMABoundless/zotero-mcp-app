@@ -1,0 +1,150 @@
+// What a host learns about the server before any tool is called (its version,
+// its instructions, each tool's title), and the status tool.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { APP_VERSION, READING_VERBS, WRITING_VERBS } from "../server.js";
+import { startHarness, jsonOf, on, type Route } from "./helpers/harness.js";
+
+const ROOT = path.dirname(import.meta.dirname);
+
+interface Status {
+  ok: boolean; message: string; app: { name: string; version: string };
+  account?: { userID: string; username: string };
+  permissions?: { read: boolean; write: boolean; notes: boolean; files: boolean };
+  libraries: { library: string; type: string; name: string; configured: boolean; default: boolean; read: boolean; write: boolean }[];
+  undo: { recording: boolean; file?: string; changes?: number };
+  problems: string[];
+}
+
+const keyInfo = (over: Record<string, unknown> = {}) => ({
+  key: "test-key-not-real", userID: 111, username: "ada", displayName: "",
+  access: { user: { library: true, files: true, notes: true, write: true }, groups: { all: { library: true, write: true } } }, ...over,
+});
+const group = (id: number, name: string, data: Record<string, unknown> = {}, isAdmin = false) =>
+  ({ id, version: 1, data: { id, name, owner: 999, libraryEditing: "members", ...data }, meta: { numItems: 3, isAdmin } });
+
+async function status(routes: Route[], env: Parameters<typeof startHarness>[1] = {}) {
+  const harness = await startHarness(routes, env);
+  try {
+    const result = await harness.client.callTool({ name: "zotero_status", arguments: {} });
+    assert.deepEqual(harness.unmatched.map(c => `${c.method} ${c.url.pathname}`), [], "requests with no canned reply");
+    assert.ok(harness.calls.every(c => c.method === "GET"), "status only reads");
+    const text = JSON.stringify(result);
+    assert.equal(text.includes("test-key-not-real"), false, "the API key is never part of the answer");
+    return { data: jsonOf<Status>(result), isError: result.isError === true, calls: harness.calls, changeLog: harness.changeLog };
+  } finally {
+    await harness.close();
+  }
+}
+
+test("the version is the same everywhere it is written", async () => {
+  const { client, close } = await startHarness([]);
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf-8")) as { version: string };
+    const lock = JSON.parse(fs.readFileSync(path.join(ROOT, "package-lock.json"), "utf-8")) as { version: string; packages: Record<string, { version: string }> };
+    const view = /new App\(\{ name: "Zotero Library", version: "([^"]+)" \}\)/.exec(fs.readFileSync(path.join(ROOT, "src/mcp-app.tsx"), "utf-8"))?.[1];
+    assert.deepEqual([client.getServerVersion()?.version, pkg.version, lock.version, lock.packages[""].version, view], Array(5).fill(APP_VERSION));
+  } finally {
+    await close();
+  }
+});
+
+test("the server says once what holds for every tool", async () => {
+  const { client, close } = await startHarness([]);
+  try {
+    const instructions = client.getInstructions() ?? "";
+    for (const rule of [/default library/, /zotero_status lists the libraries/, /titles begin with Add, Update, Move, Remove or Undo/, /get the user's go-ahead/,
+      /Nothing is ever deleted for good/, /zotero_undo reverses/, /Zotero's trash/, /Do not write them yourself/, /asked the app to wait/]) {
+      assert.match(instructions, rule);
+    }
+    const { tools } = await client.listTools();
+    const libraryNotes = new Set(tools.map(t => (t.inputSchema as { properties?: Record<string, { description?: string }> }).properties?.library?.description).filter(Boolean));
+    assert.equal(libraryNotes.size, 1, "the library argument is described the same way on every tool");
+    assert.ok([...libraryNotes][0]!.length < 110, "and briefly, because the rule is in the instructions");
+  } finally {
+    await close();
+  }
+});
+
+test("every tool has a title whose first word says whether it reads or writes", async () => {
+  const { client, close } = await startHarness([]);
+  try {
+    const { tools } = await client.listTools();
+    const titles = tools.map(t => t.title ?? "");
+    assert.equal(new Set(titles).size, tools.length, "no two tools share a title");
+    for (const tool of tools) {
+      const first = (tool.title ?? "").split(" ")[0];
+      assert.match(tool.title ?? "", /Zotero/, tool.name);
+      const verbs = tool.annotations?.readOnlyHint ? READING_VERBS : WRITING_VERBS;
+      assert.ok(verbs.includes(first), `${tool.name}: “${tool.title}” should begin with one of ${verbs.join(", ")}`);
+    }
+    assert.equal(READING_VERBS.some(v => WRITING_VERBS.includes(v)), false);
+  } finally {
+    await close();
+  }
+});
+
+test("status reports the account, each library with what may be done in it, and undo", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/keys/current"), reply: keyInfo() },
+    { match: on("GET", "/users/111/groups"), reply: [group(222, "Reading Group"), group(333, "Closed Group", { libraryEditing: "admins" }), group(444, "My Own Group", { libraryEditing: "admins", owner: 111 })] },
+  ];
+  const { data, isError, calls, changeLog } = await status(routes, { ZOTERO_GROUP_IDS: "222" });
+  assert.equal(isError, false);
+  assert.deepEqual([data.ok, data.problems], [true, []]);
+  assert.deepEqual(data.app, { name: "Zotero Library", version: APP_VERSION });
+  assert.deepEqual(data.account, { userID: "111", username: "ada" });
+  assert.deepEqual(data.permissions, { read: true, write: true, notes: true, files: true });
+  assert.deepEqual(data.libraries, [
+    { library: "user", type: "user", name: "My Library", configured: true, default: true, read: true, write: true },
+    { library: "222", type: "group", name: "Reading Group", configured: true, default: false, read: true, write: true },
+    { library: "333", type: "group", name: "Closed Group", configured: false, default: false, read: true, write: false },
+    { library: "444", type: "group", name: "My Own Group", configured: false, default: false, read: true, write: true },
+  ], "a group that only its admins may change is not writable for a member");
+  assert.deepEqual(data.undo, { recording: true, file: changeLog, changes: 0 });
+  assert.equal(data.message, "Zotero is reachable as ada. The key can read 4 libraries and change 3 libraries. Changes are recorded for undo (0 so far).");
+  assert.deepEqual(calls.map(c => c.url.pathname), ["/keys/current", "/users/111/groups"]);
+  assert.ok(calls.every(c => c.headers.get("Zotero-API-Key") === "test-key-not-real"));
+});
+
+test("a key Zotero refuses, or no key, is reported with what to do, and nothing else is asked", async () => {
+  const refused = await status([{ match: on("GET", "/keys/current"), reply: "Invalid key", status: 403 }], { ZOTERO_GROUP_IDS: "222" });
+  assert.equal(refused.data.ok, false);
+  assert.match(refused.data.problems[0], /Zotero does not accept the API key.*zotero\.org\/settings\/keys/);
+  assert.equal(refused.data.account, undefined);
+  assert.deepEqual(refused.data.libraries.map(l => [l.library, l.configured, l.read]), [["user", true, false], ["222", true, false]], "the settings are still shown");
+  assert.equal(refused.calls.length, 1);
+
+  const none = await status([], { ZOTERO_API_KEY: undefined });
+  assert.match(none.data.problems[0], /^ZOTERO_API_KEY is not set/);
+  assert.equal(none.calls.length, 0);
+});
+
+test("settings that do not fit the key are each named", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/keys/current"), reply: keyInfo({ userID: 555, access: { user: { library: true }, groups: { "222": { library: true, write: false } } } }) },
+    { match: on("GET", "/users/555/groups"), reply: [group(222, "Reading Group"), group(666, "Not Allowed")] },
+  ];
+  const { data } = await status(routes, { ZOTERO_GROUP_IDS: "222,666,777", ZOTERO_DEFAULT_LIBRARY: "888" });
+  assert.equal(data.ok, false);
+  assert.deepEqual(data.permissions, { read: true, write: false, notes: false, files: false });
+  assert.deepEqual(data.libraries.map(l => [l.library, l.read, l.write]), [["user", true, false], ["222", true, false], ["666", false, false], ["777", false, false]]);
+  assert.equal(data.problems.length, 4);
+  assert.match(data.problems[0], /ZOTERO_USER_ID is 111, but this key belongs to user 555/);
+  assert.match(data.problems[1], /Group 777 is named in ZOTERO_GROUP_IDS, but this account is not a member of it/);
+  assert.match(data.problems[2], /The key may not read the group “Not Allowed” \(666\)/);
+  assert.match(data.problems[3], /The default library \(ZOTERO_DEFAULT_LIBRARY=888\) is not one this key can reach/);
+  assert.match(data.message, /The key can read 2 libraries and change 0 libraries\./);
+});
+
+test("status says when Zotero has asked the app to wait, and when undo is off", async () => {
+  const busy = await status([{ match: on("GET", "/keys/current"), reply: "Rate limited", status: 429, headers: { "Retry-After": "300" } }]);
+  assert.equal(busy.data.ok, false);
+  assert.match(busy.data.problems[0], /^Zotero asked this app to wait 5 minutes/);
+
+  const off = await status([{ match: on("GET", "/keys/current"), reply: keyInfo() }, { match: on("GET", "/users/111/groups"), reply: [] }], { ZOTERO_CHANGE_LOG: "off" });
+  assert.deepEqual(off.data.undo, { recording: false });
+  assert.equal(off.data.message, "Zotero is reachable as ada. The key can read 1 library and change it. Undo is off (ZOTERO_CHANGE_LOG=off): changes are made without a record.");
+});

@@ -10,6 +10,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_get_item` — fetch one item with notes + attachments
 - `zotero_get_fulltext` — extracted PDF text (when Zotero has indexed the attachment)
 - `zotero_list_libraries` — list configured personal + group libraries
+- `zotero_status` — whether Zotero can be reached, whose key this is, every library the key can reach with what it may do there, and whether undo is recording; lists anything wrong with what to do about it
 
 **Write** (requires an API key with write permission)
 - `zotero_list_tags` — the tags in use in a library or collection, most used first
@@ -202,11 +203,14 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
 - A failed tool call is marked as an error, so the model does not mistake it for a result.
 - Each tool tells the host whether it only reads or also writes, and whether it alters what is already there. None deletes: undoing an addition moves the item to Zotero's trash.
+- Each tool has a title, which is what you see when Claude asks to use it. A title that begins with Add, Update, Move, Remove or Undo changes the library; the others (List, Search, Get, Read, Format, Export, Check, View) only read.
+- Rules that hold for every tool (which library a tool works on, asking before overwriting, undo, what to do when Zotero asks the app to wait) are sent once, as the server's instructions, when it connects.
+- `zotero_status` reaches every group your key can see, not only those in `ZOTERO_GROUP_IDS`: any of them can be used by passing its ID as `library`. `ZOTERO_GROUP_IDS` decides which appear in the view.
 
 ## Checking your work
 
 ```bash
-npm test                          # 129 tests; none of them contacts Zotero or a lookup service
+npm test                          # 136 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
