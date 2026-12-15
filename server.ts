@@ -16,7 +16,7 @@ import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
 import { isKey, type Opener } from "./desktop.js";
 import { annotationPage, collectionLink, inReadingOrder, MAX_NOTE_CHARS, openLink, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
 import { findPassages, parseQuery, termText, type Passage } from "./passages.js";
-import { createPacer, inBatches } from "./rate-limit.js";
+import { createPacer, inBatches, MAX_PER_WRITE } from "./rate-limit.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -26,7 +26,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.16.0";
+export const APP_VERSION = "1.17.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -41,9 +41,12 @@ export const INSTRUCTIONS = [
     "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
     "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both. " +
     "To quote a source or check what it says, zotero_search_fulltext finds the passages inside the files; it matches words, not meaning.",
-  "Changing things: tools whose titles begin with Add, Update, Move, Remove or Undo change the library; the others do not. " +
+  "Changing things: tools whose titles begin with Add, Update, Move, Remove, Restore or Undo change the library; the others do not. " +
     "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
     "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.",
+  "The trash: zotero_trash moves items and collections to Zotero's trash and zotero_restore_from_trash brings them back. " +
+    "This server cannot empty the trash, but Zotero itself removes what has been there longer than its setting allows (30 days unless the user changed it). " +
+    "zotero_search and zotero_list_collections take inTrash to list what is there.",
   "Undo: every change is recorded and answers with a changeId. zotero_undo reverses the latest change, or the one named; undoing an addition moves the item to Zotero's trash. " +
     "It covers changes made through this server, not changes made in Zotero itself.",
   "In the Zotero program: zotero_select shows an item or a collection in Zotero's window and zotero_open opens a file in its reader, at a page or an annotation. " +
@@ -670,13 +673,8 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
 
 // ── Public API helpers (callable from main.ts + UI) ───────────────────────────
 
-/**
- * The collections of a library. Zotero lists the ones in its trash among the
- * others, marked `deleted`; they are left out here, as they are in Zotero's
- * own window, unless `trashed` asks for them instead.
- */
-export async function listCollections(libInput?: LibraryInput, which: { trashed?: boolean } = {}): Promise<ZoteroCollection[]> {
-  const lib = resolveLibrary(libInput);
+/** Every collection Zotero holds for a library, those in its trash among them. */
+async function everyCollection(lib: LibrarySpec): Promise<ZoteroCollection[]> {
   const all: ZoteroCollection[] = [];
   let start = 0;
   while (true) {
@@ -686,6 +684,16 @@ export async function listCollections(libInput?: LibraryInput, which: { trashed?
     if (batch.length < 100) break;
     start += batch.length;
   }
+  return all;
+}
+
+/**
+ * The collections of a library. Zotero lists the ones in its trash among the
+ * others, marked `deleted`; they are left out here, as they are in Zotero's
+ * own window, unless `trashed` asks for them instead.
+ */
+export async function listCollections(libInput?: LibraryInput, which: { trashed?: boolean } = {}): Promise<ZoteroCollection[]> {
+  const all = await everyCollection(resolveLibrary(libInput));
   // A collection inside one that is in the trash is in the trash with it, whether or not it carries the mark itself
   const byKey = new Map(all.map(c => [c.key, c]));
   const inTrash = (c: ZoteroCollection): boolean => {
@@ -705,6 +713,160 @@ export function collectionRows(cols: ZoteroCollection[]): CollectionRow[] {
   const inside = new Map<string, number>();
   for (const c of cols) if (c.data.parentCollection) inside.set(c.data.parentCollection, (inside.get(c.data.parentCollection) ?? 0) + 1);
   return cols.map(c => ({ key: c.key, name: c.data.name, parentCollection: c.data.parentCollection || null, numItems: c.meta?.numItems ?? 0, numCollections: inside.get(c.key) ?? 0 }));
+}
+
+// ── The trash ─────────────────────────────────────────────────────────────────
+
+export interface TrashResult extends Recorded {
+  ok: boolean;
+  message: string;
+  /** The items moved to the trash, or restored from it */
+  items: { key: string; title: string }[];
+  /** The collections moved or restored, the subcollections of those named among them */
+  collections: { key: string; name: string }[];
+  /** Already where they were asked to be */
+  unchanged: string[];
+  not_found: string[];
+  failed: { key: string; message: string }[];
+}
+
+const count = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * Moves items and collections to Zotero's trash, or restores them from it.
+ * Nothing is deleted. A collection goes, and comes back, with all its
+ * subcollections, as it does in Zotero itself; the items in it stay in the
+ * library. An item's notes and files follow it without being marked
+ * themselves. Every item and collection changed is recorded, so undo puts
+ * back exactly what this did.
+ */
+export async function setTrashed(libInput: LibraryInput | undefined, input: { itemKeys?: string[]; collectionKeys?: string[] }, toTrash: boolean): Promise<TrashResult> {
+  const none = { items: [], collections: [], unchanged: [], not_found: [], failed: [] };
+  const itemKeys = [...new Set((input.itemKeys ?? []).map(k => k.trim()).filter(Boolean))];
+  const collectionKeys = [...new Set((input.collectionKeys ?? []).map(k => k.trim()).filter(Boolean))];
+  const aim = toTrash ? "move to the trash" : "restore";
+  if (itemKeys.length === 0 && collectionKeys.length === 0) return { ok: false, ...none, message: `Give the keys of the items (itemKeys) or collections (collectionKeys) to ${aim}.` };
+  if (itemKeys.length > MAX_PER_WRITE || collectionKeys.length > MAX_PER_WRITE) return { ok: false, ...none, message: `At most ${MAX_PER_WRITE} items and ${MAX_PER_WRITE} collections can be given at once.` };
+  const lib = resolveLibrary(libInput);
+  const tool = toTrash ? "zotero_trash" : "zotero_restore_from_trash";
+
+  const unchanged: string[] = [];
+  const not_found: string[] = [];
+  const failed: TrashResult["failed"] = [];
+  const notes: string[] = [];
+
+  // Items, as they are now, the trash included
+  const itemWrites: { key: string; version: number; deleted: 0 | 1 }[] = [];
+  const titles = new Map<string, string>();
+  const parents = new Map<string, string>();
+  if (itemKeys.length > 0) {
+    const real = itemKeys.filter(isKey);
+    const found = new Map<string, ZoteroItemRaw>();
+    if (real.length > 0) {
+      const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: real.join(","), includeTrashed: 1, limit: 50 } });
+      for (const raw of body as ZoteroItemRaw[]) found.set(raw.key, raw);
+    }
+    for (const key of itemKeys) {
+      const raw = found.get(key);
+      if (!raw) { not_found.push(key); continue; }
+      if (raw.data.itemType === "annotation") { failed.push({ key, message: "an annotation has no place in the trash: it is removed in Zotero's reader" }); continue; }
+      if (Boolean(raw.data.deleted) === toTrash) { unchanged.push(key); continue; }
+      titles.set(key, simplifyItem(raw).title);
+      if (raw.data.parentItem) parents.set(key, raw.data.parentItem);
+      itemWrites.push({ key, version: raw.version, deleted: toTrash ? 1 : 0 });
+    }
+  }
+
+  // Collections: each one named, and every collection inside it
+  const collectionWrites: Array<Record<string, unknown> & { key: string; version: number }> = [];
+  const names = new Map<string, string>();
+  const namedKeys = new Set(collectionKeys);
+  let every = new Map<string, ZoteroCollection>();
+  if (collectionKeys.length > 0) {
+    every = new Map((await everyCollection(lib)).map(c => [c.key, c]));
+    const inside = new Map<string, string[]>();
+    for (const c of every.values()) if (c.data.parentCollection) inside.set(c.data.parentCollection, [...(inside.get(c.data.parentCollection) ?? []), c.key]);
+    const wanted: string[] = [];
+    const add = (key: string, depth = 0): void => {
+      if (wanted.includes(key) || depth > 50) return;
+      wanted.push(key);
+      for (const child of inside.get(key) ?? []) add(child, depth + 1);
+    };
+    for (const key of collectionKeys) {
+      if (every.has(key)) add(key);
+      else not_found.push(key);
+    }
+    for (const key of wanted) {
+      const c = every.get(key)!;
+      if (Boolean(c.data.deleted) === toTrash) { if (namedKeys.has(key)) unchanged.push(key); continue; }
+      names.set(key, c.data.name);
+      collectionWrites.push({ key, version: c.version, ...collectionBody(c.data), deleted: toTrash });
+    }
+  }
+
+  const asked = itemKeys.length + collectionKeys.length;
+  if (itemWrites.length === 0 && collectionWrites.length === 0) {
+    const said = [unchanged.length > 0 ? `${unchanged.join(", ")} ${unchanged.length === 1 ? "is" : "are"} already ${toTrash ? "in the trash" : "out of the trash"}` : "",
+      not_found.length > 0 ? `not in the library: ${not_found.join(", ")}` : "", failed.length > 0 ? `not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}` : ""].filter(Boolean).join("; ");
+    return { ok: failed.length === 0 && not_found.length < asked, ...none, unchanged, not_found, failed, message: `Nothing needed changing: ${said}.` };
+  }
+
+  await requireChangeLog();
+  const refusedBy = (answer: unknown): Record<string, { code?: number; message?: string }> => (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
+  const why = (r: { code?: number; message?: string }): string => (r.code === 412 ? "it was changed somewhere else at the same moment; try again" : r.message ?? "Zotero refused the change");
+  const items: TrashResult["items"] = [];
+  for (const chunk of inBatches(itemWrites)) {
+    const refused = refusedBy((await zoteroFetch(lib, "/items", { method: "POST", body: chunk })).body);
+    chunk.forEach((w, index) => (refused[index] ? failed.push({ key: w.key, message: why(refused[index]) }) : items.push({ key: w.key, title: titles.get(w.key) ?? "" })));
+  }
+  const collections: TrashResult["collections"] = [];
+  for (const chunk of inBatches(collectionWrites)) {
+    const refused = refusedBy((await zoteroFetch(lib, "/collections", { method: "POST", body: chunk })).body);
+    chunk.forEach((w, index) => (refused[index] ? failed.push({ key: w.key, message: why(refused[index]) }) : collections.push({ key: w.key, name: names.get(w.key) ?? "" })));
+  }
+
+  // Something restored stays out of sight while what it sits in is still in the trash
+  if (!toTrash) {
+    const above = [...new Set(items.map(i => parents.get(i.key)).filter((k): k is string => !!k))];
+    if (above.length > 0) {
+      const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: above.join(","), includeTrashed: 1, limit: 50 } });
+      const hidden = (body as ZoteroItemRaw[]).filter(p => p.data.deleted).map(p => p.key);
+      if (hidden.length > 0) notes.push(`What was restored stays out of sight until the item it belongs to is restored too: ${hidden.join(", ")}.`);
+    }
+    const restored = new Set(collections.map(c => c.key));
+    const stillUnder = new Set<string>();
+    for (const key of [...collections.map(c => c.key), ...unchanged.filter(k => namedKeys.has(k))]) {
+      for (let up = every.get(key)?.data.parentCollection, depth = 0; up && depth < 50; depth++) {
+        const parent = every.get(up);
+        if (parent?.data.deleted && !restored.has(up)) stillUnder.add(up);
+        up = parent?.data.parentCollection;
+      }
+    }
+    if (stillUnder.size > 0) notes.push(`A collection stays out of sight while the collection it is inside is in the trash; restore that one too: ${[...stillUnder].join(", ")}.`);
+  }
+
+  const kind = toTrash ? "trashed" as const : "restored" as const;
+  const steps: Step[] = [...items.map(i => ({ kind, itemKey: i.key, title: i.title })), ...collections.map(c => ({ kind, object: "collection" as const, itemKey: c.key, title: c.name }))];
+  const extra = collections.filter(c => !namedKeys.has(c.key)).length;
+  const what = [items.length > 0 ? (items.length === 1 ? named(items[0].title) : count(items.length, "item")) : "",
+    collections.length > 0 ? `${collections.length - extra === 1 && collections.length === 1 ? `the collection ${named(collections[0].name)}` : count(collections.length - extra, "collection")}${extra > 0 ? ` with ${count(extra, "subcollection")}` : ""}` : ""].filter(Boolean).join(" and ");
+  let recorded: Recorded = {};
+  if (steps.length > 0) recorded = await recordChange(lib, tool, toTrash ? `Moved ${what} to the trash` : `Restored ${what} from the trash`, steps);
+
+  const said: string[] = [];
+  if (steps.length > 0) {
+    said.push(toTrash
+      ? `Moved ${what} to Zotero's trash. Nothing is deleted: zotero_restore_from_trash${recorded.changeId ? " or zotero_undo" : ""} brings ${steps.length === 1 ? "it" : "them"} back, for as long as Zotero keeps ${steps.length === 1 ? "it" : "them"} in the trash (its own setting empties the trash after 30 days unless changed).`
+      : `Restored ${what} from Zotero's trash.`);
+    if (toTrash && items.length > 0) said.push("An item's notes and files go with it.");
+    if (toTrash && collections.length > 0) said.push("The items that were in a trashed collection stay in the library.");
+  } else said.push("Nothing was changed.");
+  if (unchanged.length > 0) said.push(`Already ${toTrash ? "in the trash" : "out of the trash"}: ${unchanged.join(", ")}.`);
+  if (failed.length > 0) said.push(`Not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}.`);
+  if (not_found.length > 0) said.push(`Not in the library: ${not_found.join(", ")}.`);
+  said.push(...notes);
+  if (recorded.not_recorded) said.push(recorded.not_recorded);
+  return { ok: failed.length === 0 && not_found.length < asked, items, collections, unchanged, not_found, failed, ...recorded, message: said.join(" ") };
 }
 
 // ── Changing collections ──────────────────────────────────────────────────────
@@ -874,7 +1036,7 @@ export async function listTags(
 
 export async function searchItems(
   libInput: LibraryInput | undefined,
-  params: { q?: string; qmode?: "titleCreatorYear" | "everything"; itemType?: string; tag?: string | string[]; collectionKey?: string; limit?: number; start?: number; includeAttachments?: boolean; sort?: string; direction?: "asc" | "desc" },
+  params: { q?: string; qmode?: "titleCreatorYear" | "everything"; itemType?: string; tag?: string | string[]; collectionKey?: string; limit?: number; start?: number; includeAttachments?: boolean; sort?: string; direction?: "asc" | "desc"; inTrash?: boolean },
 ): Promise<{ items: SimpleItem[]; totalResults: number; hasMore: boolean }> {
   const lib = resolveLibrary(libInput);
   const limit = Math.min(Math.max(params.limit ?? 25, 1), 100);
@@ -883,11 +1045,16 @@ export async function searchItems(
   const tags = (Array.isArray(params.tag) ? params.tag : [params.tag ?? ""]).map(t => t.trim()).filter(Boolean);
   const sort = SORT_KEYS.includes(params.sort as SortKey) ? (params.sort as SortKey) : "dateModified";
 
-  // Exclude attachments by default to keep results useful
-  let itemType = params.itemType;
-  if (!itemType && !params.includeAttachments) itemType = "-attachment";
+  if (params.inTrash && params.collectionKey) throw new Error("The trash is searched as a whole: leave out collectionKey when inTrash is set.");
 
-  const endpoint = params.collectionKey
+  // Exclude attachments by default to keep results useful. The trash is listed whole:
+  // a file or a note can be there on its own, apart from the item it belongs to.
+  let itemType = params.itemType;
+  if (!itemType && !params.includeAttachments && !params.inTrash) itemType = "-attachment";
+
+  const endpoint = params.inTrash
+    ? "/items/trash"
+    : params.collectionKey
     ? `/collections/${params.collectionKey}/items/top`
     : `/items/top`;
 
@@ -1902,7 +2069,7 @@ const READ_ONLY_TOOLS = new Set([
   "zotero_get_notes", "zotero_search_fulltext",
 ]);
 
-const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection"]);
+const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash"]);
 
 // Tools that change nothing in the library but do something on the user's screen: they show an
 // item or open a file in the Zotero program. They are not marked as only reading, so that a host
@@ -1912,7 +2079,7 @@ const SHOWING_TOOLS = new Set(["zotero_select", "zotero_open"]);
 /** How a title begins: one of these for a tool that only reads, */
 export const READING_VERBS = ["Check", "Export", "Format", "Get", "List", "Read", "Search", "View"];
 /** one of these for a tool that changes the library, */
-export const WRITING_VERBS = ["Add", "Move", "Remove", "Undo", "Update"];
+export const WRITING_VERBS = ["Add", "Move", "Remove", "Restore", "Undo", "Update"];
 /** and one of these for a tool that shows something in the Zotero program. */
 export const SHOWING_VERBS = ["Open", "Show"];
 
@@ -1975,8 +2142,8 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         "",
         "Core MCP tools available to call directly:",
         "  zotero_status            — the libraries the key can reach, what it may do in each, and whether undo is on",
-        "  zotero_list_collections  — browse the folder tree",
-        "  zotero_search            — search items; filter by collection, item type and tags; sort",
+        "  zotero_list_collections  — browse the folder tree, or the collections in the trash",
+        "  zotero_search            — search items; filter by collection, item type and tags; sort; or search the trash",
         "  zotero_list_tags         — the tags in use, most used first",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_notes         — an item's notes in full, and the highlights and comments made on its PDFs",
@@ -1995,6 +2162,8 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         "  zotero_move_items        — add items to collections, or take them out",
         "  zotero_add_collection    — create a collection, at the top level or inside another",
         "  zotero_update_collection — rename a collection, or move it inside another or to the top level",
+        "  zotero_trash             — move items or collections to Zotero's trash (nothing is deleted)",
+        "  zotero_restore_from_trash — bring items or collections back from the trash",
         "  zotero_list_changes      — the changes this app has made, newest first, each with its changeId",
         "  zotero_undo              — reverse a change this app made (the latest, or one by changeId)",
       ].join("\n") }],
@@ -2024,11 +2193,15 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     server,
     "zotero_list_collections",
     "List Zotero collections",
-    "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side. Collections in Zotero's trash are left out.",
-    { library: LibrarySchema },
-    async ({ library }) => {
+    "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side. " +
+    "Collections in Zotero's trash are left out; with inTrash, those are listed instead, each with the collections inside it.",
+    {
+      inTrash: z.boolean().optional().describe("List the collections in Zotero's trash instead of those in the library"),
+      library: LibrarySchema,
+    },
+    async ({ inTrash, library }) => {
       try {
-        const collections = collectionRows(await listCollections(library));
+        const collections = collectionRows(await listCollections(library, { trashed: inTrash }));
         return { content: [{ type: "text" as const, text: JSON.stringify({ collections }) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
@@ -2043,7 +2216,9 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     "Search Zotero",
     "Search Zotero items. Returns simplified metadata (title, creators, year, abstract, tags, DOI). " +
     "Scope to a single collection by passing collectionKey. Excludes attachments by default. " +
-    "Can be narrowed by item type and by tags, and put in order by date, title, creator and more.",
+    "Can be narrowed by item type and by tags, and put in order by date, title, creator and more. " +
+    "With inTrash it searches Zotero's trash instead, or lists it when no query is given: " +
+    "notes and files trashed on their own are listed too, each with the key of the item it belongs to (parentItem).",
     {
       query:         z.string().optional().describe("Quick-search terms (matches across title, creators, tags, abstract when qmode=everything)"),
       qmode:         z.enum(["titleCreatorYear", "everything"]).optional().describe("Search mode — 'everything' (default) also searches tags, notes and the indexed text of an item's files; 'titleCreatorYear' only titles, creators and years"),
@@ -2052,13 +2227,14 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
       sort:          z.enum(SORT_KEYS).optional().describe("Order by: dateModified (default), dateAdded, title, creator, date (of publication), itemType, publicationTitle"),
       direction:     z.enum(["asc", "desc"]).optional().describe("Default: newest first for dates, A to Z otherwise"),
       collectionKey: z.string().optional().describe("Restrict to items in this collection"),
+      inTrash:       z.boolean().optional().describe("Search Zotero's trash instead of the library. Not with collectionKey"),
       limit:         z.number().int().min(1).max(100).optional().default(25),
       start:         z.number().int().min(0).optional().default(0),
       library:       LibrarySchema,
     },
-    async ({ query, qmode, itemType, tag, sort, direction, collectionKey, limit, start, library }) => {
+    async ({ query, qmode, itemType, tag, sort, direction, collectionKey, inTrash, limit, start, library }) => {
       try {
-        const result = await searchItems(library, { q: query, qmode, itemType, tag, sort, direction, collectionKey, limit, start });
+        const result = await searchItems(library, { q: query, qmode, itemType, tag, sort, direction, collectionKey, inTrash, limit, start });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
@@ -2485,6 +2661,51 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     async ({ collectionKey, name, parentCollection, library }) => {
       try {
         const result = await updateCollection(library, { collectionKey, name, parentCollection });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── trash, restore_from_trash ────────────────────────────────────────────────
+  const trashKeys = {
+    itemKeys:       z.array(z.string()).max(50).optional().describe("Keys of the items: sources, notes or files. At most 50"),
+    collectionKeys: z.array(z.string()).max(50).optional().describe("Keys of the collections. At most 50"),
+    library:        LibrarySchema,
+  };
+  addTool(
+    server,
+    "zotero_trash",
+    "Move items or collections to the Zotero trash",
+    "Move items, collections or both to Zotero's trash. Nothing is deleted: zotero_restore_from_trash or zotero_undo brings them back. " +
+    "This app never empties the trash, but Zotero itself removes what has been there longer than its setting allows (30 days unless the user changed it). " +
+    "An item's notes and files go to the trash with it. A collection goes with all its subcollections; the items in it stay in the library. " +
+    "The answer lists what was moved and has a changeId for zotero_undo. Keys already in the trash are reported and left alone. " +
+    "Say what will be moved and get the user's go-ahead first, unless they asked for exactly this.",
+    trashKeys,
+    async ({ itemKeys, collectionKeys, library }) => {
+      try {
+        const result = await setTrashed(library, { itemKeys, collectionKeys }, true);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  addTool(
+    server,
+    "zotero_restore_from_trash",
+    "Restore items or collections from the Zotero trash",
+    "Take items, collections or both out of Zotero's trash and put them back where they were. " +
+    "zotero_search and zotero_list_collections, each with inTrash, list what is in the trash. " +
+    "A collection comes back with all its subcollections. An item comes back with its notes and files, except those that were moved to the trash on their own: name those too. " +
+    "The answer lists what was restored and has a changeId for zotero_undo, which moves it to the trash again.",
+    trashKeys,
+    async ({ itemKeys, collectionKeys, library }) => {
+      try {
+        const result = await setTrashed(library, { itemKeys, collectionKeys }, false);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };

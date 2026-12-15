@@ -5,8 +5,8 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 ## Features
 
 **Read**
-- `zotero_list_collections` — browse the folder tree; collections in Zotero's trash are left out
-- `zotero_search` — full-library or collection-scoped search, with tag/itemType filters
+- `zotero_list_collections` — browse the folder tree; collections in Zotero's trash are left out, or with `inTrash` listed instead
+- `zotero_search` — full-library or collection-scoped search, with tag/itemType filters; with `inTrash`, searches or lists Zotero's trash
 - `zotero_get_item` — fetch one item with notes + attachments
 - `zotero_get_notes` — an item's notes in full, and the highlights, underlines and comments made on its PDFs in Zotero's reader, in reading order with their pages
 - `zotero_search_fulltext` — search inside the files (PDFs, web snapshots, EPUBs) and get the passages where the words occur, each with its place in the file's text; across the library, in one collection, or in chosen items
@@ -27,6 +27,8 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_add_collection` — create a collection, at the top level or inside another
 - `zotero_update_collection` — rename a collection, or move it inside another or to the top level; its items and subcollections stay in it
 - `zotero_remove_tags` — take tags off an item
+- `zotero_trash` — move items, collections or both to Zotero's trash; a collection goes with its subcollections, and its items stay in the library. Nothing is deleted
+- `zotero_restore_from_trash` — bring items and collections back from the trash
 - `zotero_get_template` — the list of item types, or for one type the fields it takes with the names Zotero shows, the creator types it takes (the usual one first), and a blank item
 
 **In the Zotero program** (when the server runs on the same Mac as Zotero)
@@ -123,6 +125,8 @@ Zotero's Web API has no undo, so the app keeps its own. Every tool that changes 
 | An item or note added (`zotero_create_item`, `zotero_add_by_identifier`, `zotero_add_note`) | Moves it to Zotero's trash, where it can be restored. Nothing is ever deleted for good |
 | A collection created (`zotero_add_collection`) | Moves the collection to Zotero's trash; any items put in it since stay in the library |
 | A collection renamed or moved (`zotero_update_collection`) | Puts its earlier name and place back. If the collection it was in is gone, it is left where it is |
+| Items or collections moved to the trash (`zotero_trash`) | Restores exactly the ones that change moved, and nothing that was in the trash before |
+| Items or collections restored (`zotero_restore_from_trash`) | Moves the same ones to the trash again |
 | An undo | Puts the change back: give the undo's own `changeId` |
 
 - With no `changeId`, `zotero_undo` reverses the most recent change still in effect. Calling it again goes one change further back.
@@ -224,6 +228,11 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "Rename 'Misc' to 'To sort', and move it under 'Archive'."
 > Claude calls `zotero_add_collection` or `zotero_update_collection`, then `zotero_move_items` for the items. Each answers with a `changeId`, so "undo that" puts it back.
 
+**Use the trash**
+> "Move these three duplicates to the trash." / "Trash the 'Old drafts' collection."
+> "What is in my Zotero trash?" / "Restore the article about river deltas from the trash."
+> Claude calls `zotero_trash` or `zotero_restore_from_trash`, and `zotero_search` with `inTrash` to see what is there. Each change answers with a `changeId`, so "undo that" reverses it.
+
 **Annotate with notes/tags**
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
@@ -235,21 +244,23 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - A passage has no page number, because the text Zotero keeps has no page breaks: its `offset` is its place in that text. A file that Zotero matched by its name, or whose words are split across lines, is listed without passages and says why. A PDF with no text layer (a scan that was never run through OCR) cannot be found.
 - `zotero_select` and `zotero_open` change nothing in the library. They hand a `zotero://` link to the Zotero program with the Mac's `open` command, which works when a desktop app starts the server (`--stdio`) on a Mac that has Zotero; Zotero is started if it is not running. Run over HTTP, or on another system, the server opens nothing: the tools answer with the link instead, which does the same when followed on a computer with Zotero. Only links the app builds itself, from keys it has first looked up in the library, are opened. Zotero does not answer back, so the tools cannot confirm what its window shows, and an item that has not yet synced to that computer cannot be shown.
 - Annotations are read, never written. Drawings and image selections are listed without their picture. Each annotation and note carries a `zotero://` link that opens it in the Zotero program on a computer that has it. A page is given twice: `page` counts the file's pages from 1, and `pageLabel` is the number printed on the page.
+- The app moves things to Zotero's trash and never empties it: it does not use the Web API's delete requests at all. Zotero itself removes what has been in the trash longer than its setting allows ("Automatically remove items in the trash deleted more than 30 days ago", on unless you changed it), and after that neither restore nor undo can bring it back.
+- An item goes to the trash with its notes and files, which are not marked themselves and come back with it. A note or file moved to the trash on its own stays there when its item is restored, until it is named too. A collection goes with every collection inside it, as in Zotero, and comes back with them; the items it held stay in the library throughout. Annotations are not moved to the trash.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
 - The app keeps to the pace Zotero asks of its clients: at most four requests at a time, and at most 50 items in one write. When Zotero asks it to wait (a `Backoff` header, or a `429` or `503` reply with `Retry-After`), it waits and sends the request again, up to three times and 20 seconds in all. If Zotero asks for longer than that, the tool stops and says how long to wait, and nothing more is sent until that time is up.
 - Attachments are excluded from search results by default; pass `includeAttachments: true` (via the tool) or `itemType: "attachment"` if you need them.
 
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
 - A failed tool call is marked as an error, so the model does not mistake it for a result.
-- Each tool tells the host whether it only reads or also writes, and whether it alters what is already there. None deletes: undoing an addition moves the item to Zotero's trash.
-- Each tool has a title, which is what you see when Claude asks to use it. A title that begins with Add, Update, Move, Remove or Undo changes the library; the others (List, Search, Get, Read, Format, Export, Check, View) only read.
+- Each tool tells the host whether it only reads or also writes, and whether it alters what is already there. None deletes: `zotero_trash`, and undoing an addition, move things to Zotero's trash.
+- Each tool has a title, which is what you see when Claude asks to use it. A title that begins with Add, Update, Move, Remove, Restore or Undo changes the library; the others (List, Search, Get, Read, Format, Export, Check, View) only read.
 - Rules that hold for every tool (which library a tool works on, asking before overwriting, undo, what to do when Zotero asks the app to wait) are sent once, as the server's instructions, when it connects.
 - `zotero_status` reaches every group your key can see, not only those in `ZOTERO_GROUP_IDS`: any of them can be used by passing its ID as `library`. `ZOTERO_GROUP_IDS` decides which appear in the view.
 
 ## Checking your work
 
 ```bash
-npm test                          # 192 tests; none of them contacts Zotero or a lookup service
+npm test                          # 203 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 

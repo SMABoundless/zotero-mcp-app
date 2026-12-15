@@ -55,7 +55,7 @@ test("the server says once what holds for every tool", async () => {
   const { client, close } = await startHarness([]);
   try {
     const instructions = client.getInstructions() ?? "";
-    for (const rule of [/default library/, /zotero_status lists the libraries/, /titles begin with Add, Update, Move, Remove or Undo/, /get the user's go-ahead/,
+    for (const rule of [/default library/, /zotero_status lists the libraries/, /titles begin with Add, Update, Move, Remove, Restore or Undo/, /cannot empty the trash/, /get the user's go-ahead/,
       /Nothing is ever deleted for good/, /zotero_undo reverses/, /Zotero's trash/, /Do not write them yourself/, /asked the app to wait/]) {
       assert.match(instructions, rule);
     }

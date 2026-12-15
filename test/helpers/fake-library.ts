@@ -2,7 +2,8 @@
 // test can make a change, undo it, and read the result back. It answers the
 // way the Web API does where the app depends on it: a write is refused when the
 // item's version has moved on, a list of items leaves out the trash unless
-// asked, and several items written at once take only the fields sent. It
+// asked, the trash has a list of its own, and several items written at once
+// take only the fields sent. It
 // holds collections too: those in the trash are listed among the others,
 // marked `deleted`, as Zotero lists them.
 import type { Call, Route } from "./harness.js";
@@ -73,6 +74,17 @@ export function fakeLibrary(
     { match: c => c.method === "PATCH" && isItem(c) && !one(c), reply: "Item not found", status: 404 },
     { match: c => c.method === "PATCH" && isItem(c) && stale(one(c)!, c.headers.get("If-Unmodified-Since-Version") ?? undefined), reply: "Item has been modified since specified version", status: 412 },
     { match: c => c.method === "PATCH" && isItem(c), reply: (c: Call) => { write(one(c)!, c.body as Record<string, unknown>); return ""; }, status: 204 },
+    {
+      // What is in the trash, the newest change first; `q` looks in the titles
+      match: c => c.method === "GET" && c.url.pathname === `${prefix}/items/trash`,
+      reply: (c: Call) => {
+        const q = (c.url.searchParams.get("q") ?? "").toLowerCase();
+        const type = c.url.searchParams.get("itemType");
+        return [...items.values()]
+          .filter(i => i.data.deleted && (!q || String(i.data.title ?? "").toLowerCase().includes(q)) && (!type || i.data.itemType === type))
+          .sort((a, b) => b.version - a.version).map(shown);
+      },
+    },
     {
       match: c => c.method === "GET" && c.url.pathname === `${prefix}/items`,
       reply: (c: Call) => {
