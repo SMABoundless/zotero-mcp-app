@@ -1,6 +1,6 @@
 {
   "name": "zotero-mcp-app",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "MCP App for browsing, searching, and adding items to a Zotero library via the Zotero Web API",
   "type": "module",
   "scripts": {

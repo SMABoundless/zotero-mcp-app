@@ -19,6 +19,9 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_create_item` — add any item type (journalArticle, book, thesis, …)
 - `zotero_add_note` — attach an HTML note to an existing item
 - `zotero_add_tags` — tag an existing item
+- `zotero_update_item` — change an item's fields and creators; reports each value before and after, and saves nothing if the item changed elsewhere in the meantime
+- `zotero_move_items` — add items to collections or take them out (taking out never deletes)
+- `zotero_remove_tags` — take tags off an item
 - `zotero_get_template` — get the blank schema for an item type
 
 **View**
@@ -127,6 +130,13 @@ Each item with a DOI has a "Full text" link that sends the reader to a copy thro
 > "Show me the books in my 'Thesis' collection tagged 'methods', newest first."
 > Claude calls `zotero_search` with `itemType`, `tag` and `sort`, and `zotero_list_tags` to find a tag's exact name. In the view, use "Sort", "Type" and "Tags" above the list, or click a tag on any item.
 
+**Edit and organise**
+> "Fix the title of item `ABCD1234`: it should end with a question mark."
+> "Move the three newest items in 'Inbox' to 'Thesis › Chapter 2'."
+> Claude calls `zotero_update_item` or `zotero_move_items`, and says what changed. In the view, open an item for "Edit details", "Remove tags" and its collections; tick items in the list for "Add to collection" and "Take out of this collection".
+
+Nothing here deletes an item. An edit is refused if the item was changed somewhere else after it was read.
+
 **Cite your sources**
 > "Give me an APA reference list for the items in my 'Thesis' collection."
 > "How do I cite item `ABCD1234` in Chicago style?"
@@ -158,7 +168,7 @@ Each item with a DOI has a "Full text" link that sends the reader to a copy thro
 ## Checking your work
 
 ```bash
-npm test                          # 84 tests; none of them contacts Zotero or a lookup service
+npm test                          # 98 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -176,6 +186,7 @@ zotero-mcp-app/
 ├── main.ts              # HTTP and stdio start-up
 ├── auth.ts              # who may reach the HTTP server
 ├── cite.ts              # takes apart the formatted references Zotero returns
+├── edit.ts              # works out a change to an item before anything is sent
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID

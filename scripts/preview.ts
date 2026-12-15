@@ -47,6 +47,12 @@ const HOST = `
   document.body.appendChild(frame);
   const send = (message) => frame.contentWindow.postMessage({ jsonrpc: "2.0", ...message }, "*");
   const reply = (id, value) => send({ id, result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
+  // An item as Zotero stores it, with every field of a journal article
+  const rawOf = (i) => ({
+    itemType: i.itemType, title: i.title, date: i.year, publicationTitle: i.publicationTitle, volume: "", issue: "", pages: "",
+    DOI: i.doi, ISSN: "", url: i.url, language: "", abstractNote: i.abstractNote, extra: "", ...(i.more || {}),
+    creators: i.creators.map((n, x) => { const p = n.split(" "); return { creatorType: (i.roles || [])[x] || "author", firstName: p[0], lastName: p.slice(1).join(" ") }; }),
+  });
   const tools = {
     zotero_list_libraries: () => ({ libraries: [{ type: "user", id: "1", label: "My Library" }, { type: "group", id: "2", label: "Example Research Group" }], defaultLibrary: "user" }),
     zotero_list_collections: () => ({ collections: DATA.collections }),
@@ -61,7 +67,7 @@ const HOST = `
       const by = { title: (i) => i.title.toLowerCase(), creator: (i) => i.creators[0] || "", date: (i) => i.year }[a.sort];
       if (by) all.sort((x, y) => (by(x) < by(y) ? -1 : by(x) > by(y) ? 1 : 0) * (a.direction === "desc" ? -1 : 1));
       else if (a.sort === "dateAdded") all.reverse();
-      const scoped = a.collectionKey === "C5" ? [] : a.collectionKey ? all.slice(0, 4) : all;
+      const scoped = a.collectionKey ? all.filter((i) => i.collections.includes(a.collectionKey)) : all;
       const padded = a.collectionKey || q || narrowed ? scoped.length : 312;
       const start = a.start || 0;
       return { items: scoped.slice(0, a.limit || 10), totalResults: padded, hasMore: start + 10 < padded };
@@ -77,11 +83,51 @@ const HOST = `
       const start = a.start || 0, limit = a.limit || 60;
       return { tags: all.slice(start, start + limit), hasMore: start + limit < all.length };
     },
-    zotero_get_item: (a) => ({
-      item: DATA.items.find((i) => i.key === a.itemKey) || DATA.items[0],
-      notes: [{ key: "N1", snippet: "A made-up note", text: "A made-up note.\\nIts second line shows that lines are kept.", tags: [] }],
-      attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [] }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [] }],
-    }),
+    zotero_get_item: (a) => {
+      const item = DATA.items.find((i) => i.key === a.itemKey) || DATA.items[0];
+      return {
+        item,
+        notes: [{ key: "N1", snippet: "A made-up note", text: "A made-up note.\\nIts second line shows that lines are kept.", tags: [] }],
+        attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [] }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [] }],
+        raw: rawOf(item),
+      };
+    },
+    // Changes are kept in the page's made-up data, so they can be seen; "stale" in a title stands in for an item changed elsewhere
+    zotero_update_item: (a) => {
+      const item = DATA.items.find((i) => i.key === a.itemKey);
+      const fields = a.fields || {};
+      if (String(fields.title || "").includes("stale")) return { ok: false, key: a.itemKey, changed: [], rejected: [], message: "This item was changed somewhere else since it was read, so nothing was saved. Open it again and repeat the change." };
+      const before = rawOf(item);
+      const changed = Object.keys(fields).map((f) => ({ field: f, from: before[f] || "", to: fields[f] }));
+      if (fields.title !== undefined) item.title = fields.title;
+      if (fields.date !== undefined) item.year = (String(fields.date).match(/\\d{4}/) || [""])[0];
+      if (fields.publicationTitle !== undefined) item.publicationTitle = fields.publicationTitle;
+      if (fields.abstractNote !== undefined) item.abstractNote = fields.abstractNote;
+      if (fields.DOI !== undefined) item.doi = fields.DOI;
+      if (fields.url !== undefined) item.url = fields.url;
+      item.more = { ...(item.more || {}), ...fields };
+      if (a.creators) { changed.push({ field: "creators", from: item.creators.join("; "), to: a.creators.map((c) => c.name || c.firstName + " " + c.lastName).join("; ") }); item.creators = a.creators.map((c) => c.name || c.firstName + " " + c.lastName); item.roles = a.creators.map((c) => c.creatorType); }
+      item.version += 1;
+      return { ok: true, key: a.itemKey, changed, rejected: [], message: "Changed " + changed.map((c) => c.field).join(", ") + ".", item };
+    },
+    zotero_move_items: (a) => {
+      const moved = [], unchanged = [];
+      for (const key of a.itemKeys) {
+        const item = DATA.items.find((i) => i.key === key);
+        const added = (a.addTo || []).filter((k) => !item.collections.includes(k));
+        const removed = (a.removeFrom || []).filter((k) => item.collections.includes(k));
+        if (!added.length && !removed.length) { unchanged.push(key); continue; }
+        item.collections = item.collections.filter((k) => !removed.includes(k)).concat(added);
+        moved.push({ key, title: item.title, added, removed });
+      }
+      return { ok: true, moved, unchanged, failed: [], not_found: [], message: moved.length + " changed." };
+    },
+    zotero_remove_tags: (a) => {
+      const item = DATA.items.find((i) => i.key === a.itemKey);
+      const removed = item.tags.filter((t) => a.tags.includes(t));
+      item.tags = item.tags.filter((t) => !a.tags.includes(t));
+      return { ok: true, removed, allTags: item.tags };
+    },
     zotero_add_tags: (a) => ({ ok: true, added: a.tags, allTags: ["methods", ...a.tags] }),
     zotero_add_note: () => ({ ok: true, key: "N2" }),
     // A made-up file in the format asked for

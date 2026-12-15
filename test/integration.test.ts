@@ -20,16 +20,19 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its fourteen tools, says which only read, and registers the view", async () => {
+test("the server lists its seventeen tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item",
-      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_open", "zotero_search",
+      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items", "zotero_open",
+      "zotero_remove_tags", "zotero_search", "zotero_update_item",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
-    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item"]);
-    for (const tool of tools) assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} never deletes`);
+    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_update_item"]);
+    // The tools that alter what is already in the library say so; the rest only read or add
+    const changing = tools.filter(t => t.annotations?.destructiveHint).map(t => t.name).sort();
+    assert.deepEqual(changing, ["zotero_move_items", "zotero_remove_tags", "zotero_update_item"]);
 
     const open = tools.find(t => t.name === "zotero_open")!;
     const view = (open._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri;
@@ -441,5 +444,122 @@ test("tags are listed most used first, for a library or a collection, and can be
     assert.deepEqual([page.tags.length, page.hasMore], [5, true], "a full page means there may be more");
     assert.equal(calls[1].url.searchParams.get("start"), "5");
     assert.ok(calls.every(c => c.method === "GET"));
+  });
+});
+
+const EDIT_TEMPLATE = { itemType: "journalArticle", title: "", creators: [], abstractNote: "", publicationTitle: "", volume: "", date: "", DOI: "", url: "", extra: "", tags: [], collections: [] };
+const stored = (over: Record<string, unknown> = {}, version = 7) =>
+  record("ITEM0001", { itemType: "journalArticle", title: "Old title", date: "2019", volume: "", creators: [{ creatorType: "author", firstName: "Ada", lastName: "Lovelace" }], tags: [{ tag: "keep" }, { tag: "drop" }], collections: ["COLL0001"], ...over }, version);
+
+test("changing an item sends only what differs, guarded by the item's version, and reports before and after", async () => {
+  let saved = false;
+  const routes: Route[] = [
+    { match: on("GET", "/items/new"), reply: EDIT_TEMPLATE },
+    { match: on("GET", "/users/111/items/ITEM0001"), reply: () => (saved ? stored({ title: "New title", volume: "12" }, 8) : stored()) },
+    { match: on("PATCH", "/users/111/items/ITEM0001"), reply: () => { saved = true; return ""; }, status: 204 },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_update_item", arguments: { itemKey: "ITEM0001", fields: { title: "New title", volume: "12", date: "2019", publisher: "Nope" }, version: 7 } });
+    assert.ok(!result.isError);
+    const data = jsonOf<{ ok: boolean; message: string; changed: unknown[]; rejected: { field: string }[]; item: { title: string; version: number } }>(result);
+    assert.deepEqual(data.changed, [{ field: "title", from: "Old title", to: "New title" }, { field: "volume", from: "", to: "12" }]);
+    assert.deepEqual(data.rejected.map(r => r.field), ["publisher"]);
+    assert.deepEqual([data.item.title, data.item.version], ["New title", 8]);
+    assert.match(data.message, /Changed title, volume\. Not changed: publisher/);
+    const patch = calls.find(c => c.method === "PATCH")!;
+    assert.deepEqual(patch.body, { title: "New title", volume: "12" }, "nothing else is sent, so nothing else can be overwritten");
+    assert.equal(patch.headers.get("If-Unmodified-Since-Version"), "7");
+  });
+});
+
+test("an item changed elsewhere is not overwritten", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/items/new"), reply: EDIT_TEMPLATE },
+    { match: on("GET", "/users/111/items/ITEM0001"), reply: stored({}, 9) },
+    { match: on("PATCH", "/users/111/items/ITEM0001"), reply: "Precondition Failed", status: 412 },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    // The view read version 7; the item is now at 9
+    const stale = await client.callTool({ name: "zotero_update_item", arguments: { itemKey: "ITEM0001", fields: { title: "Mine" }, version: 7 } });
+    assert.equal(stale.isError, true);
+    assert.match(jsonOf<{ message: string }>(stale).message, /changed somewhere else.*nothing was saved/);
+    assert.equal(calls.some(c => c.method === "PATCH"), false, "the change is not even sent");
+    // It changes between being read and being written
+    const raced = await client.callTool({ name: "zotero_update_item", arguments: { itemKey: "ITEM0001", fields: { title: "Mine" } } });
+    assert.equal(raced.isError, true);
+    assert.deepEqual(jsonOf<{ changed: unknown[] }>(raced).changed, []);
+    assert.match(jsonOf<{ message: string }>(raced).message, /changed somewhere else/);
+  });
+});
+
+test("a change that changes nothing, or asks for what cannot be changed, writes nothing", async () => {
+  const routes: Route[] = [{ match: on("GET", "/items/new"), reply: EDIT_TEMPLATE }, { match: on("GET", "/users/111/items/ITEM0001"), reply: stored() }];
+  await withServer(routes, async ({ client, calls }) => {
+    const same = await client.callTool({ name: "zotero_update_item", arguments: { itemKey: "ITEM0001", fields: { title: "Old title" } } });
+    assert.ok(!same.isError);
+    assert.match(jsonOf<{ message: string }>(same).message, /Nothing to change/);
+    const refused = await client.callTool({ name: "zotero_update_item", arguments: { itemKey: "ITEM0001", fields: { itemType: "book", tags: "x" } } });
+    assert.equal(refused.isError, true);
+    assert.match(jsonOf<{ message: string }>(refused).message, /Nothing was changed.*itemType.*tags/);
+    const empty = await client.callTool({ name: "zotero_update_item", arguments: { itemKey: "ITEM0001" } });
+    assert.equal(empty.isError, true);
+    assert.ok(calls.every(c => c.method === "GET"));
+  });
+});
+
+test("items are added to one collection and taken out of another, each guarded by its version", async () => {
+  const items = [
+    record("AAAA0001", { itemType: "book", title: "First", collections: ["FROM0001"] }, 3),
+    record("BBBB0002", { itemType: "book", title: "Second", collections: ["FROM0001", "TO000002"] }, 4),
+    record("CCCC0003", { itemType: "book", title: "Third", collections: ["TO000002"] }, 5),
+    record("NOTE0004", { itemType: "note", note: "<p>n</p>", parentItem: "AAAA0001", collections: [] }, 6),
+  ];
+  const routes: Route[] = [
+    { match: on("GET", "/users/111/collections"), reply: [{ key: "TO000002", version: 1, data: { key: "TO000002", name: "To", parentCollection: false } }] },
+    { match: on("GET", "/users/111/items"), reply: items },
+    { match: on("POST", "/users/111/items"), reply: { successful: { "0": {} }, unchanged: {}, failed: { "1": { code: 412, message: "Precondition Failed" } } } },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const result = await client.callTool({ name: "zotero_move_items", arguments: { itemKeys: ["AAAA0001", "BBBB0002", "CCCC0003", "NOTE0004", "GONE0005"], addTo: ["TO000002"], removeFrom: ["FROM0001"] } });
+    const data = jsonOf<{ ok: boolean; moved: unknown[]; unchanged: string[]; failed: { key: string; message: string }[]; not_found: string[] }>(result);
+    assert.deepEqual(calls.find(c => c.method === "POST")!.body, [
+      { key: "AAAA0001", version: 3, collections: ["TO000002"] },
+      { key: "BBBB0002", version: 4, collections: ["TO000002"] },
+    ], "only items whose collections change are written, and only their collections");
+    assert.deepEqual(data.moved, [{ key: "AAAA0001", title: "First", added: ["TO000002"], removed: ["FROM0001"] }]);
+    assert.deepEqual(data.unchanged, ["CCCC0003"]);
+    assert.deepEqual(data.failed.map(f => f.key), ["NOTE0004", "BBBB0002"]);
+    assert.match(data.failed[1].message, /changed somewhere else/);
+    assert.deepEqual(data.not_found, ["GONE0005"]);
+    assert.equal(result.isError, true, "a partial result is flagged so it is read");
+    assert.equal(calls.some(c => c.method === "DELETE"), false, "nothing is ever deleted");
+  });
+});
+
+test("a move to a collection that does not exist, or with nothing to do, writes nothing", async () => {
+  await withServer([{ match: on("GET", "/users/111/collections"), reply: [] }], async ({ client, calls }) => {
+    const unknown = await client.callTool({ name: "zotero_move_items", arguments: { itemKeys: ["AAAA0001"], addTo: ["NOPE0001"] } });
+    assert.equal(unknown.isError, true);
+    assert.match(jsonOf<{ message: string }>(unknown).message, /No collection has the key NOPE0001/);
+    const nothing = await client.callTool({ name: "zotero_move_items", arguments: { itemKeys: ["AAAA0001"] } });
+    assert.match(jsonOf<{ message: string }>(nothing).message, /Say which collection/);
+    assert.ok(calls.every(c => c.method === "GET"));
+  });
+});
+
+test("tags are taken off an item, leaving the others", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/users/111/items/ITEM0001"), reply: stored() },
+    { match: on("PATCH", "/users/111/items/ITEM0001"), reply: "", status: 204 },
+  ];
+  await withServer(routes, async ({ client, calls }) => {
+    const data = jsonOf<{ removed: string[]; allTags: string[] }>(await client.callTool({ name: "zotero_remove_tags", arguments: { itemKey: "ITEM0001", tags: ["drop", "never had"] } }));
+    assert.deepEqual(data, { ok: true, removed: ["drop"], allTags: ["keep"] } as unknown as typeof data);
+    const patch = calls.find(c => c.method === "PATCH")!;
+    assert.deepEqual(patch.body, { tags: [{ tag: "keep" }] });
+    assert.equal(patch.headers.get("If-Unmodified-Since-Version"), "7");
+    const none = jsonOf<{ removed: string[] }>(await client.callTool({ name: "zotero_remove_tags", arguments: { itemKey: "ITEM0001", tags: ["never had"] } }));
+    assert.deepEqual(none.removed, []);
+    assert.equal(calls.filter(c => c.method === "PATCH").length, 1);
   });
 });

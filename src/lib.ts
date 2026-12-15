@@ -219,3 +219,66 @@ export function filterSummary(filters: ListFilters): string {
   if (filters.tags.length > 0) parts.push(`tagged ${filters.tags.map((t) => `“${t}”`).join(" and ")}`);
   return parts.join(", ");
 }
+
+// ── Editing an item ──────────────────────────────────────────────────────────
+
+/** The fields offered for editing, in the order shown. Only those the item's type has are shown. */
+export const EDIT_FIELDS: Array<{ field: string; label: string; long?: boolean; hint?: string }> = [
+  { field: "title", label: "Title" },
+  { field: "date", label: "Date", hint: "For example 2024 or 2024-03-15." },
+  { field: "publicationTitle", label: "Publication" },
+  { field: "bookTitle", label: "Book title" },
+  { field: "proceedingsTitle", label: "Proceedings title" },
+  { field: "websiteTitle", label: "Website title" },
+  { field: "university", label: "University" },
+  { field: "institution", label: "Institution" },
+  { field: "volume", label: "Volume" },
+  { field: "issue", label: "Issue" },
+  { field: "pages", label: "Pages" },
+  { field: "edition", label: "Edition" },
+  { field: "publisher", label: "Publisher" },
+  { field: "place", label: "Place" },
+  { field: "DOI", label: "DOI" },
+  { field: "ISBN", label: "ISBN" },
+  { field: "ISSN", label: "ISSN" },
+  { field: "url", label: "Web address" },
+  { field: "language", label: "Language" },
+  { field: "abstractNote", label: "Abstract", long: true },
+  { field: "extra", label: "Extra", long: true, hint: "Zotero keeps identifiers such as “PMID: 12345” here, one per line." },
+];
+
+/** Creators as editable text: one per line, "Last, First", with the role after any that is not an author. */
+export function creatorsToText(creators: Creator[]): string {
+  return creators.map((c) => {
+    const name = c.name ?? (c.lastName && c.firstName ? `${c.lastName}, ${c.firstName}` : c.lastName || c.firstName || "");
+    return c.creatorType && c.creatorType !== "author" ? `${name} (${c.creatorType})` : name;
+  }).filter(Boolean).join("\n");
+}
+
+/**
+ * The reverse of creatorsToText. A line with a comma is "Last, First"; a line
+ * without one is kept whole, as an organisation's name is. "(editor)" at the
+ * end of a line gives the role.
+ */
+export function textToCreators(text: string): Creator[] {
+  return text.split("\n").map((line) => line.trim().replace(/\s+/g, " ")).filter(Boolean).map((line) => {
+    const role = /\s*\(([A-Za-z]+)\)$/.exec(line);
+    const creatorType = role ? role[1] : "author";
+    const name = role ? line.slice(0, role.index).trim() : line;
+    const comma = name.indexOf(",");
+    const lastName = comma >= 0 ? name.slice(0, comma).trim() : "";
+    const firstName = comma >= 0 ? name.slice(comma + 1).trim() : "";
+    if (lastName && firstName) return { creatorType, firstName, lastName };
+    return { creatorType, name: lastName || firstName || name };
+  }).filter((c) => c.name !== "");
+}
+
+/** The fields whose text differs from the item's, ready to send. Ends of lines and outer spaces do not count. */
+export function changedFields(raw: Record<string, unknown>, form: Record<string, string>): Record<string, string> {
+  const tidy = (value: unknown): string => (typeof value === "string" ? value : "").replace(/\r\n/g, "\n").trim();
+  const out: Record<string, string> = {};
+  for (const [field, value] of Object.entries(form)) {
+    if (tidy(value) !== tidy(raw[field])) out[field] = tidy(value);
+  }
+  return out;
+}
