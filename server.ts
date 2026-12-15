@@ -27,7 +27,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.20.0";
+export const APP_VERSION = "1.21.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -2325,7 +2325,7 @@ export interface RenameTagsResult extends Recorded {
   more: boolean;
 }
 
-/** The most items one call of zotero_rename_tags changes */
+/** The most items one call of zotero_rename_tags or zotero_delete_tags changes */
 export const MAX_ITEMS_PER_RENAME = 500;
 const MAX_TAG_LENGTH = 255;
 
@@ -2347,6 +2347,60 @@ async function itemsWithTag(lib: LibrarySpec, tag: string, room: number): Promis
   const rest = await Promise.all(starts.map(async start => exact((await page(start)).body)));
   const all = [...exact(first.body), ...rest.flat()];
   return { items: all.slice(0, room), more: all.length > room };
+}
+
+/** The items that carry any of these tags, an item with several of them once, up to the most one call changes. */
+async function itemsCarrying(lib: LibrarySpec, names: string[]): Promise<{ found: ZoteroItemRaw[]; tags: { tag: string; items: number }[]; more: boolean }> {
+  const found = new Map<string, ZoteroItemRaw>();
+  const tags: { tag: string; items: number }[] = [];
+  let more = false;
+  for (const tag of names) {
+    const { items, more: cut } = await itemsWithTag(lib, tag, MAX_ITEMS_PER_RENAME);
+    tags.push({ tag, items: items.length });
+    more ||= cut;
+    for (const raw of items) {
+      if (found.size >= MAX_ITEMS_PER_RENAME && !found.has(raw.key)) { more = true; continue; }
+      found.set(raw.key, raw);
+    }
+  }
+  return { found: [...found.values()], tags, more };
+}
+
+/** Of these tags, the ones that have a colour. A colour belongs to a tag's name in Zotero's settings, not to the items. */
+async function colouredAmong(lib: LibrarySpec, names: Set<string>): Promise<string[]> {
+  try {
+    const { body } = await zoteroFetch(lib, "/settings/tagColors");
+    return ((body as { value?: { name?: string }[] } | null)?.value ?? []).map(c => c.name ?? "").filter(name => names.has(name));
+  } catch {
+    // No coloured tags, or the setting cannot be read: nothing to say
+    return [];
+  }
+}
+
+/** One item whose tags are to change: what goes, what comes, and the whole list it is to have */
+interface TagPlan { raw: ZoteroItemRaw; title: string; removed: TagRef[]; added: TagRef[]; next: TagRef[] }
+
+/**
+ * Gives each item its new tags, 50 items a request, each at the version it was
+ * read at, so one changed elsewhere is refused, not overwritten. The first
+ * request always goes, so that a call moves forward however long the reading
+ * took; after it no new one is started once `budgetMs` has passed since `began`.
+ */
+async function writeTagPlans<P extends TagPlan>(lib: LibrarySpec, plans: P[], began: number, budgetMs: number): Promise<{ done: P[]; failed: { key: string; message: string }[]; notReached: number }> {
+  const failed: { key: string; message: string }[] = [];
+  const done: P[] = [];
+  let notReached = 0;
+  for (const chunk of inBatches(plans)) {
+    if (done.length + failed.length > 0 && Date.now() - began > budgetMs) { notReached += chunk.length; continue; }
+    const { body } = await zoteroFetch(lib, "/items", { method: "POST", body: chunk.map(p => ({ key: p.raw.key, version: p.raw.version, tags: p.next })) });
+    const refused = (body as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
+    chunk.forEach((p, index) => {
+      const why = refused[index];
+      if (why) failed.push({ key: p.raw.key, message: why.code === 412 ? "it was changed somewhere else at the same moment; try again" : why.message ?? "Zotero refused the change" });
+      else done.push(p);
+    });
+  }
+  return { done, failed, notReached };
 }
 
 /**
@@ -2373,22 +2427,10 @@ export async function renameTags(
   if (olds.length > 50) return { ok: false, ...none, message: `At most 50 tags can be renamed at once; ${olds.length} were given.` };
   const lib = resolveLibrary(libInput);
 
-  // Read: the items that carry each tag, an item with several of them once
-  const found = new Map<string, ZoteroItemRaw>();
-  const tags: RenameTagsResult["tags"] = [];
-  let more = false;
-  for (const tag of olds) {
-    const { items, more: cut } = await itemsWithTag(lib, tag, MAX_ITEMS_PER_RENAME);
-    tags.push({ tag, items: items.length });
-    more ||= cut;
-    for (const raw of items) {
-      if (found.size >= MAX_ITEMS_PER_RENAME && !found.has(raw.key)) { more = true; continue; }
-      found.set(raw.key, raw);
-    }
-  }
+  const { found, tags, more } = await itemsCarrying(lib, olds);
   const not_found = tags.filter(t => t.items === 0).map(t => t.tag);
   const wanted = new Set(olds);
-  const plans = [...found.values()].map((raw) => {
+  const plans = found.map((raw) => {
     const have: TagRef[] = raw.data.tags ?? [];
     const removed = have.filter(t => wanted.has(t.tag));
     const hadNew = have.some(t => t.tag === newName);
@@ -2405,12 +2447,7 @@ export async function renameTags(
 
   if (plans.length === 0) return { ok: false, ...base, changed: 0, failed: [], message: `No item carries ${oldNames}. Names must match exactly, capitals included: zotero_list_tags shows them.` };
 
-  // A colour belongs to a tag's name in Zotero's settings, and does not follow the items
-  let coloured: string[] = [];
-  try {
-    const { body } = await zoteroFetch(lib, "/settings/tagColors");
-    coloured = ((body as { value?: { name?: string }[] } | null)?.value ?? []).map(c => c.name ?? "").filter(name => wanted.has(name));
-  } catch { /* no coloured tags, or the setting cannot be read: nothing to say */ }
+  const coloured = await colouredAmong(lib, wanted);
   const colourNote = coloured.length > 0 ? ` ${coloured.map(named).join(", ")} ${coloured.length === 1 ? "has a colour" : "have colours"} in Zotero, which ${input.preview ? "would stay" : "stays"} with the old name: set it for ${named(newName)} in Zotero.` : "";
   const moreNote = more ? ` More items carry ${olds.length === 1 ? "this tag" : "these tags"} than one call changes (${MAX_ITEMS_PER_RENAME}): call again for the rest.` : "";
   const missingNote = not_found.length > 0 ? ` No item carries ${not_found.map(named).join(", ")}.` : "";
@@ -2423,21 +2460,7 @@ export async function renameTags(
   }
 
   await requireChangeLog();
-  const failed: RenameTagsResult["failed"] = [];
-  const done: typeof plans = [];
-  let notReached = 0;
-  for (const chunk of inBatches(plans)) {
-    // The first batch always goes, so that a call moves forward however long the reading took
-    if (done.length + failed.length > 0 && Date.now() - began > budgetMs) { notReached += chunk.length; continue; }
-    // Each item carries the version it was read at, so one changed elsewhere is refused, not overwritten
-    const { body } = await zoteroFetch(lib, "/items", { method: "POST", body: chunk.map(p => ({ key: p.raw.key, version: p.raw.version, tags: p.next })) });
-    const refused = (body as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
-    chunk.forEach((p, index) => {
-      const why = refused[index];
-      if (why) failed.push({ key: p.raw.key, message: why.code === 412 ? "it was changed somewhere else at the same moment; try again" : why.message ?? "Zotero refused the change" });
-      else done.push(p);
-    });
-  }
+  const { done, failed, notReached } = await writeTagPlans(lib, plans, began, budgetMs);
   let recorded: Recorded = {};
   if (done.length > 0) {
     recorded = await recordChange(lib, "zotero_rename_tags", `${verb[0]} ${oldNames} ${verb[2]} ${named(newName)} on ${count(done.length, "item")}`,
@@ -2454,6 +2477,91 @@ export async function renameTags(
   if (recorded.not_recorded) said.push(recorded.not_recorded);
   return {
     ok: failed.length === 0, ...base, changed: done.length, alreadyHadNewName: doneHadNew, examples: done.slice(0, 5).map(p => p.title), failed, more: more || notReached > 0,
+    ...recorded, message: said.join(" "),
+  };
+}
+
+export interface DeleteTagsResult extends Recorded {
+  ok: boolean;
+  message: string;
+  /** True when nothing was changed: the answer says what would be */
+  preview?: boolean;
+  /** Each tag given, and how many of the items read carry it */
+  tags: { tag: string; items: number }[];
+  /** How many items had tags taken off, or would have */
+  changed: number;
+  /** A few of the items, by title */
+  examples: string[];
+  failed: { key: string; message: string }[];
+  /** Tags that no item carries */
+  not_found: string[];
+  /** True when items still carry the tags after this call: call again for the rest */
+  more: boolean;
+}
+
+/**
+ * Deletes tags from a library. A tag exists in Zotero only as long as an item
+ * carries it, so each tag is taken off every item that has it, 50 items a
+ * request, each at the version it was read at; the Web API's own request for
+ * deleting tags is not used, because what it removes could not be put back.
+ * Every item changed is recorded, so undo gives it its tags again. With
+ * `preview` nothing is written. The limits are those of renameTags.
+ */
+export async function deleteTags(
+  libInput: LibraryInput | undefined,
+  input: { tags: string[]; preview?: boolean },
+  budgetMs = 40_000,
+): Promise<DeleteTagsResult> {
+  const began = Date.now();
+  const none = { tags: [], changed: 0, examples: [], failed: [], not_found: [], more: false };
+  const names = [...new Set(input.tags.map(t => t.trim()).filter(Boolean))];
+  if (names.length === 0) return { ok: false, ...none, message: "Give the tags to delete, by their exact names (zotero_list_tags shows them)." };
+  if (names.length > 50) return { ok: false, ...none, message: `At most 50 tags can be deleted at once; ${names.length} were given.` };
+  const lib = resolveLibrary(libInput);
+
+  const { found, tags, more } = await itemsCarrying(lib, names);
+  const not_found = tags.filter(t => t.items === 0).map(t => t.tag);
+  const wanted = new Set(names);
+  const plans = found.map((raw) => {
+    const have: TagRef[] = raw.data.tags ?? [];
+    return { raw, title: simplifyItem(raw).title, removed: have.filter(t => wanted.has(t.tag)), added: [] as TagRef[], next: have.filter(t => !wanted.has(t.tag)) };
+  });
+  const one = names.length === 1;
+  const theTags = one ? `the tag ${named(names[0])}` : `the tags ${names.map(named).join(", ")}`;
+  const base = { tags, examples: plans.slice(0, 5).map(p => p.title), not_found, more };
+
+  if (plans.length === 0) return { ok: false, ...base, changed: 0, failed: [], message: `No item carries ${theTags}. Names must match exactly, capitals included: zotero_list_tags shows them.` };
+
+  const coloured = await colouredAmong(lib, wanted);
+  const colourNote = coloured.length > 0 ? ` ${coloured.map(named).join(", ")} ${coloured.length === 1 ? "has a colour" : "have colours"} in Zotero, which ${input.preview ? "would stay" : "stays"} in its settings: Zotero goes on listing a coloured tag until its colour is removed there.` : "";
+  const moreNote = more ? ` More items carry ${one ? "this tag" : "these tags"} than one call changes (${MAX_ITEMS_PER_RENAME}): call again for the rest.` : "";
+  const missingNote = not_found.length > 0 ? ` No item carries ${not_found.map(named).join(", ")}.` : "";
+
+  if (input.preview) {
+    return {
+      ok: true, preview: true, ...base, changed: plans.length, failed: [],
+      message: `Would remove ${theTags} from ${count(plans.length, "item")}${more ? "." : `, after which no item carries ${one ? "it" : "them"} and the ${one ? "tag is" : "tags are"} gone. The items themselves stay.`}${colourNote}${missingNote}${moreNote} Nothing was changed.`,
+    };
+  }
+
+  await requireChangeLog();
+  const { done, failed, notReached } = await writeTagPlans(lib, plans, began, budgetMs);
+  let recorded: Recorded = {};
+  if (done.length > 0) {
+    recorded = await recordChange(lib, "zotero_delete_tags", `Removed ${theTags} from ${count(done.length, "item")}`,
+      done.map(p => ({ kind: "tags" as const, itemKey: p.raw.key, title: p.title, added: p.added, removed: p.removed })));
+  }
+  const left = more || failed.length > 0 || notReached > 0;
+  const said = [done.length > 0
+    ? `Removed ${theTags} from ${count(done.length, "item")}.${left ? "" : ` No item carries ${one ? "it" : "them"} now, so the ${one ? "tag is" : "tags are"} gone from the library.`}${recorded.changeId ? ` zotero_undo puts ${one ? "it" : "them"} back.` : ""}`
+    : "Nothing was changed."];
+  if (failed.length > 0) said.push(`Not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}.`);
+  if (notReached > 0) said.push(`${count(notReached, "item")} not reached in the time one call has: call again for the rest.`);
+  const notes = `${colourNote}${missingNote}${moreNote}`.trim();
+  if (notes) said.push(notes);
+  if (recorded.not_recorded) said.push(recorded.not_recorded);
+  return {
+    ok: failed.length === 0, ...base, changed: done.length, examples: done.slice(0, 5).map(p => p.title), failed, more: more || notReached > 0,
     ...recorded, message: said.join(" "),
   };
 }
@@ -2498,7 +2606,7 @@ const READ_ONLY_TOOLS = new Set([
   "zotero_get_notes", "zotero_search_fulltext", "zotero_list_duplicates",
 ]);
 
-const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash", "zotero_edit_note", "zotero_rename_tags"]);
+const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash", "zotero_edit_note", "zotero_rename_tags", "zotero_delete_tags"]);
 
 // Tools that change nothing in the library but do something on the user's screen: they show an
 // item or open a file in the Zotero program. They are not marked as only reading, so that a host
@@ -2546,7 +2654,7 @@ function addTool<Shape extends z.ZodRawShape>(
  * given only when the server runs where Zotero does (see main.ts); without
  * it, the tools that show things in Zotero answer with the link instead.
  */
-export function createServer(options: { open?: Opener; scanWaitMs?: number; renameBudgetMs?: number } = {}): McpServer {
+export function createServer(options: { open?: Opener; scanWaitMs?: number; tagBudgetMs?: number } = {}): McpServer {
   const server = new McpServer({ name: APP_NAME, version: APP_VERSION }, { instructions: INSTRUCTIONS });
   // What this server has read of each library for zotero_list_duplicates; it lasts as long as the server runs
   const scans: DuplicateScans = new Map();
@@ -2592,6 +2700,7 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; rena
         "  zotero_add_tags          — tag an existing item",
         "  zotero_remove_tags       — take tags off an item",
         "  zotero_rename_tags       — rename a tag across the library, or merge several into one (preview first)",
+        "  zotero_delete_tags       — take a tag off every item that carries it, so the tag is gone (preview first)",
         "  zotero_update_item       — change an item's fields (title, authors, date, ...)",
         "  zotero_move_items        — add items to collections, or take them out",
         "  zotero_add_collection    — create a collection, at the top level or inside another",
@@ -3077,7 +3186,35 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; rena
     },
     async ({ tags, newName, preview, library }) => {
       try {
-        const result = await renameTags(library, { tags, newName, preview }, options.renameBudgetMs);
+        const result = await renameTags(library, { tags, newName, preview }, options.tagBudgetMs);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── delete_tags ──────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_delete_tags",
+    "Remove Zotero tags from every item",
+    "Delete tags from a whole library. Each tag is taken off every item that carries it, notes and files and items in the trash among them; " +
+    "a tag exists only while an item carries it, so after that it is gone. The items themselves stay and nothing else about them changes. " +
+    "Names are exact, capitals included. " +
+    "Call it first with preview, which changes nothing and says how many items would change, with a few examples; " +
+    "tell the user that and get their go-ahead before calling it without preview. " +
+    "One call changes at most 500 items: if the answer has more, call again for the rest. " +
+    "The answer has a changeId; zotero_undo puts the tags back on the items that call changed. " +
+    "To take a tag off one item, use zotero_remove_tags; to fold one tag into another, zotero_rename_tags.",
+    {
+      tags:    z.array(z.string().min(1)).min(1).max(50).describe("Exact names of the tags to delete (zotero_list_tags shows them)"),
+      preview: z.boolean().optional().describe("Say what would change without changing anything"),
+      library: LibrarySchema,
+    },
+    async ({ tags, preview, library }) => {
+      try {
+        const result = await deleteTags(library, { tags, preview }, options.tagBudgetMs);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
