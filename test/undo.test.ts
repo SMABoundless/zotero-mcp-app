@@ -253,7 +253,7 @@ test("the record is one line per change, readable only by its owner, and survive
     const listed = await call<Listed>("zotero_list_changes", { limit: 1 });
     assert.deepEqual([listed.changes.length, listed.total], [1, 2]);
     assert.match(listed.message ?? "", /1 line of the change log could not be read and was left out/);
-    assert.match((await call<Listed>("zotero_list_changes", { itemKey: "OTHER999" })).message ?? "", /^No recorded change touched item OTHER999\./);
+    assert.match((await call<Listed>("zotero_list_changes", { itemKey: "OTHER999" })).message ?? "", /^No recorded change touched the item or collection OTHER999\./);
 
     const undo = await call<Undo>("zotero_undo");
     assert.equal(undo.isError, false);
