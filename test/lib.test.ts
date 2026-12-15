@@ -114,3 +114,33 @@ test("a tag is switched on and off, and the filters are said in words", () => {
   assert.equal(filterSummary({ sort: "title", itemType: "journalArticle", tags: ["methods", "to read"] }), "type: journal article, tagged “methods” and “to read”");
   assert.equal(filterSummary({ ...NO_FILTERS, tags: ["x"] }), "tagged “x”");
 });
+
+import { changedFields, creatorsToText, EDIT_FIELDS, textToCreators } from "../src/lib.js";
+
+test("creators become editable text and come back unchanged", () => {
+  const creators = [
+    { creatorType: "author", firstName: "Ada", lastName: "Lovelace" },
+    { creatorType: "author", name: "The Royal Society" },
+    { creatorType: "editor", firstName: "Mary Ann", lastName: "de la Cruz" },
+    { creatorType: "translator", name: "Plato" },
+  ];
+  const text = creatorsToText(creators);
+  assert.equal(text, "Lovelace, Ada\nThe Royal Society\nde la Cruz, Mary Ann (editor)\nPlato (translator)");
+  assert.deepEqual(textToCreators(text), creators);
+});
+
+test("typed creators are read as Last, First; a line without a comma is kept whole", () => {
+  assert.deepEqual(textToCreators("  Curie,  Marie \n\nWorld Health Organization\nSolo,\n(editor)"), [
+    { creatorType: "author", firstName: "Marie", lastName: "Curie" },
+    { creatorType: "author", name: "World Health Organization" },
+    { creatorType: "author", name: "Solo" },
+  ], "a role with no name is dropped");
+  assert.deepEqual(textToCreators(""), []);
+});
+
+test("only the fields that were edited are sent", () => {
+  const raw = { title: "Old", date: "2019", abstractNote: "Line one\nLine two", volume: "" };
+  assert.deepEqual(changedFields(raw, { title: "Old ", date: "2020", abstractNote: "Line one\r\nLine two", volume: "" }), { date: "2020" });
+  assert.deepEqual(changedFields(raw, { title: "", volume: "3" }), { title: "", volume: "3" });
+  assert.equal(new Set(EDIT_FIELDS.map(f => f.field)).size, EDIT_FIELDS.length);
+});

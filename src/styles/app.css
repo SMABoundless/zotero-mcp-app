@@ -258,3 +258,20 @@ select.input { width: auto; max-width: 100%; }
 .tag-browser-head .input { flex: 1 1 200px; max-width: 320px; }
 .tag-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; max-height: 220px; overflow-y: auto; }
 .filter-group { display: inline-flex; align-items: center; gap: 8px; }
+
+/* ── Editing and moving ───────────────────────────────────────────────────── */
+.edit-form { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--oa-border); }
+.picker { margin-top: 8px; }
+.picker-list { list-style: none; margin: 8px 0 0; padding: 0; border: 1px solid var(--oa-border); border-radius: var(--oa-radius); overflow: hidden; }
+.picker-list li + li { border-top: 1px solid var(--oa-border); }
+.picker-item {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+  padding: 8px 12px; border: 0; background: var(--oa-surface); color: var(--oa-text);
+  font: inherit; font-size: 0.875rem; text-align: left; cursor: pointer;
+}
+.picker-item:hover:not(:disabled) { background: var(--oa-accent-soft); }
+.picker-item:disabled { opacity: 0.6; cursor: default; }
+.collection-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 2px 0; }
+.move-panel { margin-bottom: 10px; }
+.move-panel .section-label { margin-bottom: 4px; }
+.tag.is-button.is-removable { border-color: var(--oa-border-strong); }

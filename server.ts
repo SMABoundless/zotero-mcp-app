@@ -9,6 +9,7 @@ import path from "node:path";
 import { z } from "zod";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
 import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
+import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
 import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
 
@@ -628,6 +629,151 @@ export async function exportItems(
   };
 }
 
+// ── Changing existing items ──────────────────────────────────────────────────
+
+/** Zotero's refusal when the item was changed after it was read. */
+const changedElsewhere = (e: unknown): boolean => /Zotero API 412/.test(errMsg(e));
+const CHANGED_ELSEWHERE = "This item was changed somewhere else since it was read, so nothing was saved. Open it again and repeat the change.";
+
+export interface UpdateResult {
+  ok: boolean;
+  message: string;
+  key: string;
+  /** Each field that changed, with its value before and after, so the change can be reported and undone */
+  changed: FieldChange[];
+  /** Changes that were not made, and why */
+  rejected: Rejected[];
+  item?: SimpleItem;
+}
+
+/**
+ * Changes fields of one item. Only the fields that differ are sent, and only
+ * if the item is still as it was read (`version`, when the caller read it
+ * earlier), so a change made elsewhere is never overwritten.
+ */
+export async function updateItem(
+  libInput: LibraryInput | undefined,
+  itemKey: string,
+  changes: { fields?: Record<string, unknown>; creators?: EditCreator[]; version?: number },
+): Promise<UpdateResult> {
+  const lib = resolveLibrary(libInput);
+  const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
+  const raw = body as ZoteroItemRaw;
+  const plan = planEdit(raw.data, await templateFields(raw.data.itemType), changes);
+  const base = { key: itemKey, changed: plan.changed, rejected: plan.rejected };
+  if (changes.version !== undefined && changes.version !== raw.version) {
+    return { ok: false, ...base, changed: [], message: CHANGED_ELSEWHERE };
+  }
+  if (plan.changed.length === 0) {
+    return {
+      ok: plan.rejected.length === 0, ...base, item: simplifyItem(raw),
+      message: plan.rejected.length > 0 ? `Nothing was changed. ${plan.rejected.map(r => `${r.field}: ${r.reason}`).join("; ")}.` : "Nothing to change: the item already has these values.",
+    };
+  }
+  try {
+    await zoteroFetch(lib, `/items/${itemKey}`, { method: "PATCH", body: plan.patch, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } });
+  } catch (e) {
+    if (changedElsewhere(e)) return { ok: false, ...base, changed: [], message: CHANGED_ELSEWHERE };
+    throw e;
+  }
+  const after = (await zoteroFetch(lib, `/items/${itemKey}`)).body as ZoteroItemRaw;
+  const names = plan.changed.map(c => c.field).join(", ");
+  return {
+    ok: true, ...base, item: simplifyItem(after),
+    message: `Changed ${names}.${plan.rejected.length > 0 ? ` Not changed: ${plan.rejected.map(r => `${r.field} (${r.reason})`).join("; ")}.` : ""}`,
+  };
+}
+
+export interface MoveResult {
+  ok: boolean;
+  message: string;
+  /** Items whose collections changed, and how */
+  moved: { key: string; title: string; added: string[]; removed: string[] }[];
+  /** Items that were already where they were asked to be */
+  unchanged: string[];
+  failed: { key: string; message: string }[];
+  not_found: string[];
+}
+
+/**
+ * Puts items into collections and takes them out of others. Taking an item
+ * out of a collection does not delete it: it stays in the library.
+ */
+export async function moveItems(
+  libInput: LibraryInput | undefined,
+  input: { itemKeys: string[]; addTo?: string[]; removeFrom?: string[] },
+): Promise<MoveResult> {
+  const none = { moved: [], unchanged: [], failed: [], not_found: [] };
+  const keys = [...new Set(input.itemKeys.map(k => k.trim()).filter(Boolean))];
+  const addTo = [...new Set((input.addTo ?? []).map(k => k.trim()).filter(Boolean))];
+  const removeFrom = [...new Set((input.removeFrom ?? []).map(k => k.trim()).filter(Boolean))];
+  if (keys.length === 0) return { ok: false, ...none, message: "Give the keys of the items to move." };
+  if (keys.length > 50) return { ok: false, ...none, message: `At most 50 items can be moved at once; ${keys.length} were given.` };
+  if (addTo.length === 0 && removeFrom.length === 0) return { ok: false, ...none, message: "Say which collection to add the items to (addTo), or to take them out of (removeFrom)." };
+  const lib = resolveLibrary(libInput);
+
+  if (addTo.length > 0) {
+    const { body } = await zoteroFetch(lib, "/collections", { query: { collectionKey: addTo.join(","), limit: 100 } });
+    const known = new Set((body as ZoteroCollection[]).map(c => c.key));
+    const unknown = addTo.filter(k => !known.has(k));
+    if (unknown.length > 0) return { ok: false, ...none, message: `No collection has the key ${unknown.join(", ")}. Use zotero_list_collections to find the key.` };
+  }
+
+  const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: keys.join(","), limit: 100 } });
+  const found = new Map((body as ZoteroItemRaw[]).map(i => [i.key, i]));
+  const not_found = keys.filter(k => !found.has(k));
+  const moved: MoveResult["moved"] = [];
+  const unchanged: string[] = [];
+  const failed: MoveResult["failed"] = [];
+  const writes: { key: string; version: number; collections: string[] }[] = [];
+  for (const key of keys) {
+    const raw = found.get(key);
+    if (!raw) continue;
+    if (raw.data.parentItem) { failed.push({ key, message: "This is a note or attachment of another item; move the item it belongs to." }); continue; }
+    const plan = planCollections(raw.data.collections ?? [], addTo, removeFrom);
+    if (plan.added.length === 0 && plan.removed.length === 0) { unchanged.push(key); continue; }
+    writes.push({ key, version: raw.version, collections: plan.next });
+    moved.push({ key, title: simplifyItem(raw).title, added: plan.added, removed: plan.removed });
+  }
+
+  if (writes.length > 0) {
+    // Each item carries the version it was read at, so one changed elsewhere is refused, not overwritten
+    const { body: answer } = await zoteroFetch(lib, "/items", { method: "POST", body: writes });
+    const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
+    for (const [index, why] of Object.entries(refused)) {
+      const key = writes[Number(index)]?.key;
+      if (!key) continue;
+      failed.push({ key, message: why.code === 412 ? CHANGED_ELSEWHERE : why.message ?? "Zotero refused the change." });
+      moved.splice(moved.findIndex(m => m.key === key), 1);
+    }
+  }
+
+  const said: string[] = [];
+  if (moved.length > 0) said.push(`${moved.length === 1 ? "1 item" : `${moved.length} items`} changed`);
+  if (unchanged.length > 0) said.push(`${unchanged.length} already there`);
+  if (failed.length > 0) said.push(`${failed.length} not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}`);
+  if (not_found.length > 0) said.push(`not in the library: ${not_found.join(", ")}`);
+  return { ok: failed.length === 0 && not_found.length < keys.length, moved, unchanged, failed, not_found, message: said.join("; ") + "." };
+}
+
+/** Takes tags off an item. A tag the item does not have is ignored. */
+export async function removeTags(libInput: LibraryInput | undefined, itemKey: string, tags: string[]): Promise<{ removed: string[]; allTags: string[] }> {
+  const lib = resolveLibrary(libInput);
+  const { version, tags: existing } = await fetchItemVersionAndTags(lib, itemKey);
+  const unwanted = new Set(tags.map(t => t.trim()).filter(Boolean));
+  const kept = existing.filter(t => !unwanted.has(t));
+  const removed = existing.filter(t => unwanted.has(t));
+  if (removed.length === 0) return { removed: [], allTags: existing };
+  try {
+    await zoteroFetch(lib, `/items/${itemKey}`, {
+      method: "PATCH", body: { tags: kept.map(tag => ({ tag })) }, extraHeaders: { "If-Unmodified-Since-Version": String(version) },
+    });
+  } catch (e) {
+    throw changedElsewhere(e) ? new Error(CHANGED_ELSEWHERE) : e;
+  }
+  return { removed, allTags: kept };
+}
+
 async function fetchItemVersionAndTags(lib: LibrarySpec, itemKey: string): Promise<{ version: number; tags: string[] }> {
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
   const raw = body as ZoteroItemRaw;
@@ -655,11 +801,14 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 
 // ── Registering a tool ────────────────────────────────────────────────────────
 
-// Tools that only read. The others add to the library; none deletes or overwrites.
+// Tools that only read. Of the others, most only add; the ones in CHANGING_TOOLS alter what is
+// already there (a field's value, an item's collections or tags). None deletes an item.
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
   "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags",
 ]);
+
+const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags"]);
 
 /** Registers a tool from its fields, and tells the host whether it reads or writes. */
 function addTool<Shape extends z.ZodRawShape>(
@@ -675,8 +824,8 @@ function addTool<Shape extends z.ZodRawShape>(
     {
       description,
       inputSchema: z.object(shape),
-      // Every tool talks to zotero.org; the writing tools only ever add
-      annotations: { readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: true },
+      // Every tool talks to zotero.org; a tool that alters what is already there says so
+      annotations: { readOnlyHint: readOnly, destructiveHint: CHANGING_TOOLS.has(name), idempotentHint: readOnly, openWorldHint: true },
     },
     (args) => handler(args as z.infer<z.ZodObject<Shape>>),
   );
@@ -685,7 +834,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.6.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.7.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -719,6 +868,9 @@ export function createServer(): McpServer {
         "  zotero_create_item       — add a new item by hand (journalArticle, book, webpage, ...)",
         "  zotero_add_note          — attach an HTML note to an item",
         "  zotero_add_tags          — tag an existing item",
+        "  zotero_remove_tags       — take tags off an item",
+        "  zotero_update_item       — change an item's fields (title, authors, date, ...)",
+        "  zotero_move_items        — add items to collections, or take them out",
       ].join("\n") }],
     }),
   );
@@ -995,6 +1147,81 @@ export function createServer(): McpServer {
       try {
         const result = await addTags(library, itemKey, tags);
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, ...result }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── remove_tags ──────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_remove_tags",
+    "Take tags off an existing Zotero item. Tags the item does not have are ignored. The item itself is not deleted.",
+    {
+      itemKey: z.string(),
+      tags:    z.array(z.string()).min(1).describe("Exact names of the tags to remove"),
+      library: LibrarySchema,
+    },
+    async ({ itemKey, tags, library }) => {
+      try {
+        const result = await removeTags(library, itemKey, tags);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, ...result }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── update_item ──────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_update_item",
+    "Change fields of an existing Zotero item: title, date, abstractNote, publicationTitle, volume, pages, DOI, url, extra and so on, and its creators. " +
+    "This overwrites the present values, so say what will change and get the user's go-ahead first, unless they asked for exactly this change. " +
+    "Only the fields given are touched. The answer lists each field's value before and after (`changed`), so the change can be reported and undone. " +
+    "Field names are Zotero's (see zotero_get_template or the `raw` part of zotero_get_item). An empty string clears a field. " +
+    "Tags and collections are not changed here: use zotero_add_tags, zotero_remove_tags and zotero_move_items. The item's type cannot be changed.",
+    {
+      itemKey:  z.string().describe("Key of the item to change"),
+      fields:   z.record(z.string(), z.string()).optional().describe("Field names and their new values, e.g. { \"title\": \"...\", \"date\": \"2021\" }"),
+      creators: z.array(z.object({
+        creatorType: z.string().optional().describe("author (default), editor, translator, ..."),
+        firstName:   z.string().optional(),
+        lastName:    z.string().optional(),
+        name:        z.string().optional().describe("For an organisation or a single-part name"),
+      })).optional().describe("If given, replaces the whole list of creators, in this order"),
+      version:  z.number().int().optional().describe("The item's version when it was read. If the item has changed since, nothing is saved"),
+      library:  LibrarySchema,
+    },
+    async ({ itemKey, fields, creators, version, library }) => {
+      try {
+        if (!fields && !creators) return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, message: "Give `fields`, `creators`, or both." }) }], isError: true };
+        const result = await updateItem(library, itemKey, { fields, creators: creators as EditCreator[] | undefined, version });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── move_items ───────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_move_items",
+    "Add items to collections and take them out of collections (up to 50 items at once). To move an item, give both addTo and removeFrom. " +
+    "Taking an item out of a collection does not delete it: it stays in the library and in its other collections. " +
+    "Say what will change and get the user's go-ahead before taking items out of a collection, unless they asked for exactly this.",
+    {
+      itemKeys:   z.array(z.string()).min(1).max(50).describe("Keys of the items"),
+      addTo:      z.array(z.string()).max(20).optional().describe("Keys of the collections to add the items to"),
+      removeFrom: z.array(z.string()).max(20).optional().describe("Keys of the collections to take the items out of"),
+      library:    LibrarySchema,
+    },
+    async ({ itemKeys, addTo, removeFrom, library }) => {
+      try {
+        const result = await moveItems(library, { itemKeys, addTo, removeFrom });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }

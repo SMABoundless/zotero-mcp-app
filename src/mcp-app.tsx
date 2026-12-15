@@ -7,14 +7,14 @@ import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type Mouse
 import { createRoot } from "react-dom/client";
 import { copyRich, copyText } from "./copy";
 import {
-  ancestorKeys, bareDoi, buildTree, collectionPath, creatorsLine, filterCollections, filterSummary, isFiltered, isWebUrl, NO_FILTERS,
+  ancestorKeys, bareDoi, buildTree, changedFields, collectionPath, creatorsLine, creatorsToText, EDIT_FIELDS, textToCreators, filterCollections, filterSummary, isFiltered, isWebUrl, NO_FILTERS,
   noteToHtml, parseCreators, parseTags, rangeText, searchArgs, SORTS, toggleTag, trimUrl, TYPE_FILTERS, typeLabel,
-  type Collection, type CollectionNode, type ListFilters,
+  type Collection, type CollectionNode, type Creator, type ListFilters,
 } from "./lib";
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.6.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.7.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -53,6 +53,25 @@ interface ItemDetail {
   item: SimpleItem;
   notes: Array<{ key: string; snippet: string; text?: string; tags: string[] }>;
   attachments: Array<{ key: string; title: string; url: string; tags: string[] }>;
+  /** Every field of the item as Zotero stores it, for editing */
+  raw?: Record<string, unknown>;
+}
+
+interface UpdateResult {
+  ok: boolean;
+  message: string;
+  changed: Array<{ field: string; from: string; to: string }>;
+  rejected: Array<{ field: string; reason: string }>;
+  item?: SimpleItem;
+}
+
+interface MoveResult {
+  ok: boolean;
+  message: string;
+  moved: Array<{ key: string; title: string; added: string[]; removed: string[] }>;
+  unchanged: string[];
+  failed: Array<{ key: string; message: string }>;
+  not_found: string[];
 }
 
 interface CiteResult {
@@ -485,10 +504,135 @@ function ItemCard({ item, onOpen, picked, canPick, onPick, chosenTags, onTag }: 
   );
 }
 
-// ── One item in full ─────────────────────────────────────────────────────────
-function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded, onTag }: {
+// ── Choosing a collection ────────────────────────────────────────────────────
+function CollectionPicker({ collections, exclude, busy, onChoose, onCancel }: {
+  collections: Collection[];
+  /** Collections not offered, e.g. the ones the item is already in */
+  exclude: string[];
+  busy: boolean;
+  onChoose: (key: string, name: string) => void;
+  onCancel: () => void;
+}) {
+  const [typed, setTyped] = useState("");
+  const inputId = useId();
+  const offered = useMemo(() => collections.filter((c) => !exclude.includes(c.key)), [collections, exclude]);
+  // A short list is shown whole; a long one waits for a few letters
+  const shown = typed.trim()
+    ? filterCollections(offered, typed, 8)
+    : offered.length <= 8
+      ? offered.map((c) => ({ key: c.key, name: c.name, within: collectionPath(collections, c.key).slice(0, -1).join(" › "), numItems: c.numItems }))
+      : [];
+  return (
+    <div className="picker">
+      <div className="inline-form">
+        <label className="visually-hidden" htmlFor={inputId}>Find a collection by name</label>
+        <input id={inputId} className="input" type="search" value={typed} autoComplete="off" autoFocus
+          onChange={(e) => setTyped(e.target.value)} placeholder={offered.length > 8 ? `Find among ${offered.length.toLocaleString("en-US")} collections` : "Type part of a collection’s name"} />
+        <button type="button" className="button is-plain" onClick={onCancel}>Cancel</button>
+      </div>
+      {typed.trim() && shown.length === 0 && <p className="meta" style={{ marginTop: 8 }}>No collection has that name.</p>}
+      {shown.length > 0 && (
+        <ul className="picker-list">
+          {shown.map((m) => (
+            <li key={m.key}>
+              <button type="button" className="picker-item" disabled={busy} onClick={() => onChoose(m.key, m.name)}>
+                <span>{m.name}</span>
+                {m.within && <span className="tree-within">{m.within}</span>}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ── Editing an item's details ────────────────────────────────────────────────
+function EditItemForm({ detail, library, onSaved, onCancel }: {
   detail: ItemDetail;
+  library: string;
+  onSaved: (result: UpdateResult) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const raw = detail.raw ?? {};
+  const fields = EDIT_FIELDS.filter((f) => f.field in raw);
+  const hasCreators = Array.isArray(raw.creators);
+  const creatorsBefore = hasCreators ? creatorsToText(raw.creators as Creator[]) : "";
+  const [form, setForm] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((f) => [f.field, typeof raw[f.field] === "string" ? (raw[f.field] as string) : ""])));
+  const [creators, setCreators] = useState(creatorsBefore);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const changes = changedFields(raw, form);
+  const creatorsChanged = hasCreators && creatorsToText(textToCreators(creators)) !== creatorsBefore;
+  const count = Object.keys(changes).length + (creatorsChanged ? 1 : 0);
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (count === 0) return;
+    setBusy(true);
+    setError("");
+    try {
+      const r = await callTool<UpdateResult>("zotero_update_item", {
+        itemKey: detail.item.key,
+        fields: Object.keys(changes).length > 0 ? changes : undefined,
+        creators: creatorsChanged ? textToCreators(creators) : undefined,
+        version: detail.item.version,
+        library,
+      });
+      if (r.ok) { await onSaved(r); return; }
+      setError(r.message);
+    } catch (e) {
+      setError(`The changes were not saved. ${message(e)}`);
+    }
+    setBusy(false);
+  };
+
+  return (
+    <form className="edit-form" onSubmit={save}>
+      {fields.filter((f) => f.field === "title").map((f) => (
+        <Field key={f.field} label={f.label}>
+          {(id) => <input id={id} className="input" value={form[f.field]} onChange={(e) => setForm({ ...form, [f.field]: e.target.value })} />}
+        </Field>
+      ))}
+      {hasCreators && (
+        <Field label="Authors and other creators" hint="One per line, as “Last, First”. A line without a comma is kept whole, for an organisation. Put the role after anyone who is not an author: “Smith, Jo (editor)”.">
+          {(id) => <textarea id={id} className="input" value={creators} onChange={(e) => setCreators(e.target.value)} rows={Math.min(8, Math.max(3, creators.split("\n").length + 1))} />}
+        </Field>
+      )}
+      <div className="field-grid">
+        {fields.filter((f) => f.field !== "title" && !f.long).map((f) => (
+          <Field key={f.field} label={f.label} hint={f.hint}>
+            {(id) => <input id={id} className="input" value={form[f.field]} onChange={(e) => setForm({ ...form, [f.field]: e.target.value })} />}
+          </Field>
+        ))}
+      </div>
+      {fields.filter((f) => f.long).map((f) => (
+        <Field key={f.field} label={f.label} hint={f.hint}>
+          {(id) => <textarea id={id} className="input" value={form[f.field]} onChange={(e) => setForm({ ...form, [f.field]: e.target.value })} rows={f.field === "abstractNote" ? 6 : 3} />}
+        </Field>
+      ))}
+      {error && <div className="error" role="alert">{error}</div>}
+      <div className="button-row">
+        <button type="submit" className="button" disabled={busy || count === 0}>
+          {busy ? "Saving…" : count === 0 ? "No changes yet" : count === 1 ? "Save 1 change" : `Save ${count} changes`}
+        </button>
+        <button type="button" className="button is-plain" disabled={busy} onClick={onCancel}>Cancel</button>
+      </div>
+      <p className="meta" style={{ marginTop: 8 }}>Saving replaces these details in your Zotero library. If the item was changed somewhere else in the meantime, nothing is saved.</p>
+    </form>
+  );
+}
+
+// ── One item in full ─────────────────────────────────────────────────────────
+function ItemDetailView({ detail, library, collections, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded, onTag, onReload, onMoved }: {
+  detail: ItemDetail;
+  collections: Collection[];
   onTag: (tag: string) => void;
+  /** Reads the item again after a change */
+  onReload: () => Promise<void>;
+  /** The item's collections changed, so the list and the counts are out of date */
+  onMoved: () => void;
   library: string;
   style: string;
   onStyle: (style: string) => void;
@@ -505,8 +649,46 @@ function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onB
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [citing, setCiting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [removingTags, setRemovingTags] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [moveBusy, setMoveBusy] = useState(false);
   const it = detail.item;
   const doi = bareDoi(it.doi);
+  const nameOf = (key: string): string => collectionPath(collections, key).join(" › ") || key;
+
+  const removeTag = async (tag: string) => {
+    setTagBusy(true);
+    setStatus(null);
+    try {
+      const r = await callTool<{ removed: string[]; allTags: string[] }>("zotero_remove_tags", { itemKey: it.key, tags: [tag], library });
+      onTagsUpdated(r.allTags);
+      if (r.allTags.length === 0) setRemovingTags(false);
+      setStatus({ ok: true, text: `Removed the tag “${tag}”.` });
+    } catch (e) {
+      setStatus({ ok: false, text: `The tag was not removed. ${message(e)}` });
+    }
+    setTagBusy(false);
+  };
+
+  const move = async (change: { addTo?: string[]; removeFrom?: string[] }, done: string) => {
+    setMoveBusy(true);
+    setStatus(null);
+    try {
+      const r = await callTool<MoveResult>("zotero_move_items", { itemKeys: [it.key], ...change, library });
+      if (r.ok) {
+        setAdding(false);
+        await onReload();
+        onMoved();
+        setStatus({ ok: true, text: r.moved.length > 0 ? done : "The item was already there." });
+      } else {
+        setStatus({ ok: false, text: r.failed[0]?.message ?? r.message });
+      }
+    } catch (e) {
+      setStatus({ ok: false, text: `The collections were not changed. ${message(e)}` });
+    }
+    setMoveBusy(false);
+  };
 
   const addTag = async (event: FormEvent) => {
     event.preventDefault();
@@ -551,6 +733,23 @@ function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onB
         <div className="meta">
           {[it.creators.join(", "), it.year, it.publicationTitle].filter(Boolean).join(" · ")}
         </div>
+
+        {editing ? (
+          <EditItemForm
+            detail={detail}
+            library={library}
+            onCancel={() => setEditing(false)}
+            onSaved={async (r) => {
+              await onReload();
+              setEditing(false);
+              setStatus({ ok: true, text: `Saved. ${r.message}` });
+            }}
+          />
+        ) : detail.raw && (
+          <div className="button-row" style={{ marginTop: 10 }}>
+            <button type="button" className="button is-quiet" onClick={() => { setEditing(true); setStatus(null); }}>Edit details</button>
+          </div>
+        )}
 
         <dl className="facts">
           {doi && (
@@ -598,7 +797,20 @@ function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onB
 
         <section className="detail-section">
           <h3 className="section-label">Tags</h3>
-          {it.tags.length === 0 ? <p className="meta">No tags yet.</p> : <Tags tags={it.tags} onPick={onTag} />}
+          {it.tags.length === 0 ? <p className="meta">No tags yet.</p> : removingTags ? (
+            <div className="tags">
+              {it.tags.map((t) => (
+                <button key={t} type="button" className="tag is-button is-removable" disabled={tagBusy} onClick={() => removeTag(t)} aria-label={`Remove the tag ${t}`}>
+                  {t} <span aria-hidden="true">×</span>
+                </button>
+              ))}
+            </div>
+          ) : <Tags tags={it.tags} onPick={onTag} />}
+          {it.tags.length > 0 && (
+            <button type="button" className="link-button" style={{ marginTop: 6 }} onClick={() => setRemovingTags(!removingTags)}>
+              {removingTags ? "Done removing tags" : "Remove tags"}
+            </button>
+          )}
           <form className="inline-form" onSubmit={addTag} style={{ marginTop: 8 }}>
             <label className="visually-hidden" htmlFor="new-tag">Add tags, separated by commas</label>
             <input id="new-tag" className="input" value={newTag} onChange={(e) => setNewTag(e.target.value)}
@@ -607,6 +819,30 @@ function ItemDetailView({ detail, library, style, onStyle, format, onFormat, onB
               {tagBusy ? "Adding…" : "Add"}
             </button>
           </form>
+        </section>
+
+        <section className="detail-section">
+          <h3 className="section-label">Collections</h3>
+          {it.collections.length === 0 ? <p className="meta">Not in any collection.</p> : (
+            <ul className="plain-list collection-list">
+              {it.collections.map((key) => (
+                <li key={key}>
+                  <span>{nameOf(key)}</span>{" "}
+                  <button type="button" className="link-button" disabled={moveBusy}
+                    onClick={() => move({ removeFrom: [key] }, `Taken out of “${nameOf(key)}”. The item is still in your library.`)}
+                    aria-label={`Take this item out of the collection ${nameOf(key)}`}>
+                    Take out
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {adding ? (
+            <CollectionPicker collections={collections} exclude={it.collections} busy={moveBusy} onCancel={() => setAdding(false)}
+              onChoose={(key, name) => move({ addTo: [key] }, `Added to “${name}”.`)} />
+          ) : (
+            <button type="button" className="button is-quiet" style={{ marginTop: 8 }} onClick={() => { setAdding(true); setStatus(null); }}>Add to a collection</button>
+          )}
         </section>
 
         <section className="detail-section">
@@ -905,8 +1141,19 @@ function ZoteroApp() {
   const [tagsOpen, setTagsOpen] = useState(false);
   const [citing, setCiting] = useState<"" | "picked" | "collection">("");
   const [panel, setPanel] = useState<"cite" | "export">("cite");
+  const [moving, setMoving] = useState<"" | "add" | "remove">(""); // moving the ticked items
+  const [moveBusy, setMoveBusy] = useState(false);
   const started = useRef(false);
   const latest = useRef(0); // the newest list request, so an older reply cannot overwrite it
+
+  const loadCollections = async (lib: string) => {
+    try {
+      const r = await callTool<{ collections: Collection[] }>("zotero_list_collections", { library: lib });
+      setCollections(r.collections);
+    } catch (e) {
+      setError(`The collections could not be loaded. ${message(e)}`);
+    }
+  };
 
   const runSearch = async (lib: string, startOffset: number, colKey: string | null, q: string, using: ListFilters = filtersNow.current) => {
     const request = ++latest.current;
@@ -971,14 +1218,7 @@ function ZoteroApp() {
     // Tags belong to a library, so none carries over; the order and the type do
     filtersNow.current = { ...filtersNow.current, tags: [] };
     setFilters(filtersNow.current);
-    (async () => {
-      try {
-        const r = await callTool<{ collections: Collection[] }>("zotero_list_collections", { library: libraryId });
-        setCollections(r.collections);
-      } catch (e) {
-        setError(`The collections could not be loaded. ${message(e)}`);
-      }
-    })();
+    void loadCollections(libraryId);
     void runSearch(libraryId, 0, null, "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [libraryId]);
@@ -1064,6 +1304,32 @@ function ZoteroApp() {
     void runSearch(libraryId, 0, selectedCol, query, next);
   };
   const toggleFilterTag = (tag: string) => applyFilters({ ...filtersNow.current, tags: toggleTag(filtersNow.current.tags, tag) });
+
+  // Adds the ticked items to a collection, or takes them out of the one being shown
+  const movePicked = async (change: { addTo?: string[]; removeFrom?: string[] }, name: string) => {
+    setMoveBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const r = await callTool<MoveResult>("zotero_move_items", { itemKeys: [...picked.keys()], ...change, library: libraryId });
+      const n = r.moved.length;
+      const items = n === 1 ? "1 item" : `${n} items`;
+      const rest = [
+        r.unchanged.length > 0 ? `${r.unchanged.length} already ${change.addTo ? "there" : "out of it"}` : "",
+        r.failed.length > 0 ? `${r.failed.length} could not be changed: ${r.failed[0].message}` : "",
+      ].filter(Boolean).join("; ");
+      const said = change.addTo ? `Added ${items} to “${name}”.` : `Took ${items} out of “${name}”. They are still in your library.`;
+      if (r.failed.length > 0 || (!r.ok && n === 0)) setError(n > 0 ? `${said} ${rest}.` : rest ? `${rest}.` : r.message);
+      else setNotice(rest ? `${said} ${rest}.` : said);
+      setMoving("");
+      if (change.removeFrom && n > 0) setPicked(new Map());
+      void loadCollections(libraryId);
+      void runSearch(libraryId, change.removeFrom ? 0 : start, selectedCol, query);
+    } catch (e) {
+      setError(`The items were not moved. ${message(e)}`);
+    }
+    setMoveBusy(false);
+  };
 
   const pick = (item: SimpleItem, on: boolean) => {
     setPicked((prev) => {
@@ -1211,6 +1477,9 @@ function ZoteroApp() {
               key={detail.item.key}
               detail={detail}
               library={libraryId}
+              collections={collections}
+              onReload={() => loadItem(detail.item.key)}
+              onMoved={() => { void loadCollections(libraryId); void runSearch(libraryId, start, selectedCol, query); }}
               style={style}
               onStyle={setStyle}
               format={format}
@@ -1297,7 +1566,11 @@ function ZoteroApp() {
                   </span>
                   <button type="button" className="button" onClick={() => { setPanel("cite"); setCiting("picked"); setNotice(""); }}>Create bibliography</button>
                   <button type="button" className="button is-quiet" onClick={() => { setPanel("export"); setCiting("picked"); setNotice(""); }}>Export</button>
-                  <button type="button" className="button is-plain" onClick={() => setPicked(new Map())}>Clear choices</button>
+                  <button type="button" className="button is-quiet" aria-expanded={moving === "add"} onClick={() => setMoving(moving === "add" ? "" : "add")}>Add to collection</button>
+                  {selectedCol && (
+                    <button type="button" className="button is-quiet" aria-expanded={moving === "remove"} onClick={() => setMoving(moving === "remove" ? "" : "remove")}>Take out of this collection</button>
+                  )}
+                  <button type="button" className="button is-plain" onClick={() => { setPicked(new Map()); setMoving(""); }}>Clear choices</button>
                 </>
               ) : (
                 <>
@@ -1314,6 +1587,29 @@ function ZoteroApp() {
                   )}
                 </>
               )}
+            </div>
+          )}
+
+          {view === "list" && moving === "add" && picked.size > 0 && (
+            <div className="card move-panel">
+              <h2 className="section-label">Add {picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`} to a collection</h2>
+              <p className="meta">They stay in the collections they are already in.</p>
+              <CollectionPicker collections={collections} exclude={[]} busy={moveBusy} onCancel={() => setMoving("")}
+                onChoose={(key, name) => movePicked({ addTo: [key] }, name)} />
+            </div>
+          )}
+          {view === "list" && moving === "remove" && picked.size > 0 && selectedCol && (
+            <div className="card move-panel" role="group" aria-label="Take items out of this collection">
+              <p>
+                Take {picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`} out of “{collectionName}”?
+                {" "}<span className="meta">They are not deleted: they stay in your library and in their other collections.</span>
+              </p>
+              <div className="button-row" style={{ marginTop: 10 }}>
+                <button type="button" className="button" disabled={moveBusy} onClick={() => movePicked({ removeFrom: [selectedCol] }, collectionName)}>
+                  {moveBusy ? "Working…" : "Take out"}
+                </button>
+                <button type="button" className="button is-plain" disabled={moveBusy} onClick={() => setMoving("")}>Cancel</button>
+              </div>
             </div>
           )}
 
