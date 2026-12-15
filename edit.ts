@@ -21,6 +21,7 @@ const NOT_EDITABLE: Record<string, string> = {
   itemType: "changing an item's type is not supported here; do it in Zotero",
   tags: "use zotero_add_tags or zotero_remove_tags",
   collections: "use zotero_move_items",
+  note: "use zotero_edit_note, which keeps what a note holds besides its words",
   relations: "relations are managed by Zotero",
   dateAdded: "Zotero sets this date itself",
   dateModified: "Zotero sets this date itself",

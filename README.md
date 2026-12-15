@@ -8,7 +8,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_list_collections` — browse the folder tree; collections in Zotero's trash are left out, or with `inTrash` listed instead
 - `zotero_search` — full-library or collection-scoped search, with tag/itemType filters; with `inTrash`, searches or lists Zotero's trash
 - `zotero_get_item` — fetch one item with notes + attachments
-- `zotero_get_notes` — an item's notes in full, and the highlights, underlines and comments made on its PDFs in Zotero's reader, in reading order with their pages
+- `zotero_get_notes` — an item's notes in full, each with its version, and the highlights, underlines and comments made on its PDFs in Zotero's reader, in reading order with their pages
 - `zotero_search_fulltext` — search inside the files (PDFs, web snapshots, EPUBs) and get the passages where the words occur, each with its place in the file's text; across the library, in one collection, or in chosen items
 - `zotero_get_fulltext` — the text Zotero has indexed for a file, whole or a part of it from a given place
 - `zotero_list_libraries` — list configured personal + group libraries
@@ -20,9 +20,10 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_export` — chosen items or a whole collection as RIS, BibTeX, BibLaTeX, CSL JSON or CSV; Zotero does the converting
 - `zotero_add_by_identifier` — add an item from its DOI, ISBN or PubMed ID; the details are looked up (DOI system and Crossref, PubMed, Open Library) and the item is not added twice
 - `zotero_create_item` — add any item type (journalArticle, book, thesis, …)
-- `zotero_add_note` — attach an HTML note to an existing item
+- `zotero_add_note` — attach a note to an existing item; HTML, or plain text, which is turned into paragraphs
+- `zotero_edit_note` — add to the end of a note, or replace it; a replace needs the version the note was read at, so an edit made since is never overwritten
 - `zotero_add_tags` — tag an existing item
-- `zotero_update_item` — change an item's fields and creators; reports each value before and after, and saves nothing if the item changed elsewhere in the meantime
+- `zotero_update_item` — change an item's fields and creators (a note's text goes through `zotero_edit_note`); reports each value before and after, and saves nothing if the item changed elsewhere in the meantime
 - `zotero_move_items` — add items to collections or take them out (taking out never deletes)
 - `zotero_add_collection` — create a collection, at the top level or inside another
 - `zotero_update_collection` — rename a collection, or move it inside another or to the top level; its items and subcollections stay in it
@@ -127,6 +128,7 @@ Zotero's Web API has no undo, so the app keeps its own. Every tool that changes 
 | A collection renamed or moved (`zotero_update_collection`) | Puts its earlier name and place back. If the collection it was in is gone, it is left where it is |
 | Items or collections moved to the trash (`zotero_trash`) | Restores exactly the ones that change moved, and nothing that was in the trash before |
 | Items or collections restored (`zotero_restore_from_trash`) | Moves the same ones to the trash again |
+| A note added to or replaced (`zotero_edit_note`) | Puts the earlier text back, unless the note was edited again since |
 | An undo | Puts the change back: give the undo's own `changeId` |
 
 - With no `changeId`, `zotero_undo` reverses the most recent change still in effect. Calling it again goes one change further back.
@@ -234,6 +236,8 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > Claude calls `zotero_trash` or `zotero_restore_from_trash`, and `zotero_search` with `inTrash` to see what is there. Each change answers with a `changeId`, so "undo that" reverses it.
 
 **Annotate with notes/tags**
+> "Add to my note on that article that the sample was only 40 people." / "Rewrite that note as three bullet points."
+> Claude calls `zotero_edit_note`, reading the note first with `zotero_get_notes` when it is to be replaced.
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
 ## Notes
@@ -243,6 +247,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - Zotero's index names at most 300 files for a word or phrase, however many have it, and a collection is searched from that same list. A search on a common word can therefore leave files out; the answer then has `mayBeIncomplete` and names the word. A search kept to chosen items (`itemKeys`, up to 25) does not use the index: the app reads those files and searches them itself, so it leaves none out.
 - A passage has no page number, because the text Zotero keeps has no page breaks: its `offset` is its place in that text. A file that Zotero matched by its name, or whose words are split across lines, is listed without passages and says why. A PDF with no text layer (a scan that was never run through OCR) cannot be found.
 - `zotero_select` and `zotero_open` change nothing in the library. They hand a `zotero://` link to the Zotero program with the Mac's `open` command, which works when a desktop app starts the server (`--stdio`) on a Mac that has Zotero; Zotero is started if it is not running. Run over HTTP, or on another system, the server opens nothing: the tools answer with the link instead, which does the same when followed on a computer with Zotero. Only links the app builds itself, from keys it has first looked up in the library, are opened. Zotero does not answer back, so the tools cannot confirm what its window shows, and an item that has not yet synced to that computer cannot be shown.
+- `zotero_edit_note` writes a note only if it is still at the version it was read at. To replace a note it must be given that version, from `zotero_get_notes`; to add to the end, the version is optional. Added text goes inside the wrapper that Zotero's note editor puts around a note, and a replacement keeps that wrapper. A replacement that would leave out an image the note holds is refused: Zotero's program erases for good an image its note no longer shows, and undo could not bring it back. A replacement that leaves out citations or highlights goes through and says so, because undo restores them with the earlier text. Zotero takes notes of up to 500,000 characters. Undo compares the note's text exactly, so a note edited again since, even slightly, is left as it is and reported.
 - Annotations are read, never written. Drawings and image selections are listed without their picture. Each annotation and note carries a `zotero://` link that opens it in the Zotero program on a computer that has it. A page is given twice: `page` counts the file's pages from 1, and `pageLabel` is the number printed on the page.
 - The app moves things to Zotero's trash and never empties it: it does not use the Web API's delete requests at all. Zotero itself removes what has been in the trash longer than its setting allows ("Automatically remove items in the trash deleted more than 30 days ago", on unless you changed it), and after that neither restore nor undo can bring it back.
 - An item goes to the trash with its notes and files, which are not marked themselves and come back with it. A note or file moved to the trash on its own stays there when its item is restored, until it is named too. A collection goes with every collection inside it, as in Zotero, and comes back with them; the items it held stay in the library throughout. Annotations are not moved to the trash.
@@ -260,7 +265,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 203 tests; none of them contacts Zotero or a lookup service
+npm test                          # 218 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -285,7 +290,7 @@ zotero-mcp-app/
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
-├── notes.ts             # notes and reader annotations as a tool returns them, and links into the Zotero program
+├── notes.ts             # notes and reader annotations as a tool returns them, links into the Zotero program, and how text is added to a note or put in its place
 ├── passages.ts          # finds where a search's words occur in a file's text, and cuts out the passages around them
 ├── mcp-app.html         # view entry (bundled by Vite into one file)
 ├── src/mcp-app.tsx      # the view (React)

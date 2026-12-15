@@ -14,7 +14,7 @@ import { planCollections, planEdit, type EditCreator, type FieldChange, type Rej
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
 import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
 import { isKey, type Opener } from "./desktop.js";
-import { annotationPage, collectionLink, inReadingOrder, MAX_NOTE_CHARS, openLink, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
+import { annotationPage, appendToNote, collectionLink, embedded, inReadingOrder, MAX_NOTE_CHARS, MAX_NOTE_LENGTH, noteHtml, openLink, replaceNote, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
 import { findPassages, parseQuery, termText, type Passage } from "./passages.js";
 import { createPacer, inBatches, MAX_PER_WRITE } from "./rate-limit.js";
 
@@ -26,7 +26,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.17.0";
+export const APP_VERSION = "1.18.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -1146,6 +1146,7 @@ export async function getNotes(
       title: noteSnippet(html),
       tags: (raw.data.tags ?? []).map(t => t.tag),
       ...(typeof raw.data.dateModified === "string" ? { dateModified: raw.data.dateModified } : {}),
+      version: raw.version,
       // One note longer than a whole answer is cut, and says so
       content: whole.length > MAX_NOTE_CHARS ? `${whole.slice(0, MAX_NOTE_CHARS)}… [cut: this note is ${whole.length.toLocaleString("en-US")} characters long]` : whole,
       link: selectLink(lib, raw.key),
@@ -1925,6 +1926,92 @@ export async function updateItem(
   };
 }
 
+export interface NoteEditResult extends Recorded {
+  ok: boolean;
+  message: string;
+  key: string;
+  /** The item the note belongs to; absent for a note that stands alone */
+  parentItem?: string;
+  /** The note's first words, as it is now */
+  title?: string;
+  /** The note's version now: what a later replace takes */
+  version?: number;
+  dateModified?: string;
+  link?: string;
+  /** How long the note's HTML was and is, in characters */
+  length?: { before: number; after: number };
+}
+
+/**
+ * Adds text to the end of a note, or replaces the whole note. The note is
+ * written only if it is still as it was read: at the version the caller gives,
+ * which a replace must give, since it overwrites what the caller last saw. A
+ * replace that would leave out an image the note holds is refused, because
+ * Zotero's program erases for good an image its note no longer shows, and
+ * undo could not bring that back.
+ */
+export async function editNote(
+  libInput: LibraryInput | undefined,
+  input: { itemKey: string; note: string; mode?: "append" | "replace"; version?: number },
+): Promise<NoteEditResult> {
+  const key = input.itemKey.trim();
+  const mode = input.mode ?? "append";
+  const refuse = (message: string): NoteEditResult => ({ ok: false, key, message });
+  const lib = resolveLibrary(libInput);
+  const found = isKey(key) ? ((await zoteroFetch(lib, "/items", { query: { itemKey: key, includeTrashed: 1, limit: 1 } })).body as ZoteroItemRaw[]) : [];
+  const raw = found[0];
+  if (!raw) return refuse(`No item has the key ${key} in this library. zotero_get_notes gives the keys of an item's notes.`);
+  if (raw.data.itemType !== "note") return refuse(`${key} is not a note (it is of the type ${raw.data.itemType}). zotero_get_notes gives the keys of an item's notes, and zotero_add_note adds a new one.`);
+  const old = String(raw.data.note ?? "");
+  const title = noteSnippet(old);
+  if (raw.data.deleted) return refuse(`The note ${named(title)} is in the trash. Restore it with zotero_restore_from_trash before changing it.`);
+  const given = noteHtml(input.note);
+  if (!given) return refuse(mode === "append" ? "Give the text to add to the note." : "Give the note's new text. To remove a note, move it to the trash with zotero_trash.");
+  if (mode === "replace" && input.version === undefined) {
+    return refuse("To replace a note, give the version that zotero_get_notes returned for it, so that an edit made after it was read is not overwritten. To add to its end instead, use mode \"append\".");
+  }
+  if (input.version !== undefined && input.version !== raw.version) {
+    return refuse(`The note ${named(title)} has been changed since it was read (it is at version ${raw.version}, not ${input.version}), so nothing was saved. Read it again with zotero_get_notes and repeat the change.`);
+  }
+
+  const next = mode === "append" ? appendToNote(old, given) : replaceNote(old, given);
+  const had = embedded(old);
+  const has = embedded(next);
+  const lostImages = had.images.filter(k => !has.images.includes(k));
+  if (lostImages.length > 0) {
+    return refuse(`The note ${named(title)} holds ${count(lostImages.length, "image")} that the new text leaves out, and Zotero's program erases for good an image its note no longer shows, which undo could not bring back. ` +
+      "Nothing was saved. Add to the note instead (mode \"append\"), or keep its <img> elements in the new text: zotero_get_notes with format \"html\" shows them.");
+  }
+  if (next.length > MAX_NOTE_LENGTH) {
+    return refuse(`The note would be ${next.length.toLocaleString("en-US")} characters long, and Zotero takes at most ${MAX_NOTE_LENGTH.toLocaleString("en-US")}. Nothing was saved.`);
+  }
+  const shown = { ...(raw.data.parentItem ? { parentItem: raw.data.parentItem } : {}), link: selectLink(lib, key) };
+  if (next === old) return { ok: true, key, ...shown, title, version: raw.version, message: "Nothing to change: the note already has this text." };
+
+  await requireChangeLog();
+  try {
+    await zoteroFetch(lib, `/items/${key}`, { method: "PATCH", body: { note: next }, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } });
+  } catch (e) {
+    if (changedElsewhere(e)) return refuse(`The note ${named(title)} was changed somewhere else at the same moment, so nothing was saved. Read it again with zotero_get_notes and repeat the change.`);
+    throw e;
+  }
+  // The text is recorded as Zotero holds it, before and after, so undo can tell whether the note was edited again
+  const after = (await zoteroFetch(lib, `/items/${key}`)).body as ZoteroItemRaw;
+  const saved = String(after.data.note ?? "");
+  const recorded = await recordChange(lib, "zotero_edit_note", `${mode === "append" ? "Added to" : "Replaced the text of"} the note ${named(title)}`,
+    [{ kind: "fields", itemKey: key, title, changes: [{ field: "note", from: old, to: saved }] }]);
+
+  const said = [mode === "append" ? `Added to the end of the note ${named(title)}.` : `Replaced the text of the note ${named(title)}.${recorded.changeId ? " zotero_undo puts the earlier text back." : ""}`];
+  const gone = [had.citations > has.citations ? count(had.citations - has.citations, "citation") : "", had.highlights > has.highlights ? count(had.highlights - has.highlights, "highlight") : ""].filter(Boolean);
+  if (gone.length > 0) said.push(`The earlier text had ${gone.join(" and ")} leading back to ${gone.length === 1 && /^1 /.test(gone[0]) ? "its source" : "their sources"} that the new text does not have.`);
+  if (recorded.not_recorded) said.push(recorded.not_recorded);
+  return {
+    ok: true, key, ...shown, title: noteSnippet(saved), version: after.version,
+    ...(typeof after.data.dateModified === "string" ? { dateModified: after.data.dateModified } : {}),
+    length: { before: old.length, after: saved.length }, ...recorded, message: said.join(" "),
+  };
+}
+
 export interface MoveResult extends Recorded {
   ok: boolean;
   message: string;
@@ -2069,7 +2156,7 @@ const READ_ONLY_TOOLS = new Set([
   "zotero_get_notes", "zotero_search_fulltext",
 ]);
 
-const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash"]);
+const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash", "zotero_edit_note"]);
 
 // Tools that change nothing in the library but do something on the user's screen: they show an
 // item or open a file in the Zotero program. They are not marked as only reading, so that a host
@@ -2155,7 +2242,8 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         "  zotero_export            — the items as RIS, BibTeX, BibLaTeX, CSL JSON or CSV",
         "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
         "  zotero_create_item       — add a new item by hand (journalArticle, book, webpage, ...)",
-        "  zotero_add_note          — attach an HTML note to an item",
+        "  zotero_add_note          — attach a note to an item",
+        "  zotero_edit_note         — add to the end of a note, or replace it",
         "  zotero_add_tags          — tag an existing item",
         "  zotero_remove_tags       — take tags off an item",
         "  zotero_update_item       — change an item's fields (title, authors, date, ...)",
@@ -2489,10 +2577,10 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
     server,
     "zotero_add_note",
     "Add a note to a Zotero item",
-    "Attach a child note (HTML body) to an existing Zotero item.",
+    "Attach a child note to an existing Zotero item. The body is HTML; plain text is turned into paragraphs. zotero_edit_note adds to a note later, or replaces it.",
     {
       parentItemKey: z.string().describe("Key of the item the note should be attached to"),
-      note:          z.string().describe("Note body — HTML is supported"),
+      note:          z.string().describe("Note body: HTML, or plain text with a blank line between paragraphs"),
       tags:          z.array(z.string()).optional(),
       library:       LibrarySchema,
     },
@@ -2501,7 +2589,7 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         const payload: Record<string, unknown> = {
           itemType:   "note",
           parentItem: parentItemKey,
-          note,
+          note:       noteHtml(note),
           ...(tags?.length ? { tags: tags.map(t => ({ tag: t })) } : {}),
         };
         const result = await createItems(library, [payload]);
@@ -2516,6 +2604,35 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
           ok: false,
           error: firstFail?.message ?? "Unknown failure",
         }) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── edit_note ────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_edit_note",
+    "Update a Zotero note",
+    "Add text to the end of a note, or replace the whole note. Takes the note's own key, which zotero_get_notes gives along with its version. " +
+    "The text is HTML; plain text is turned into paragraphs. " +
+    "To replace, give the version zotero_get_notes returned: the change is refused if the note was edited after that, so nothing written elsewhere is overwritten. " +
+    "A replace is also refused if it would leave out an image the note holds, because Zotero erases such an image for good. " +
+    "To keep a note's images, citations and highlights when replacing it, read it with format \"html\" and keep those elements; or append. " +
+    "The answer has the note's new version and a changeId; zotero_undo puts the earlier text back. " +
+    "Before replacing, say what will change and get the user's go-ahead, unless they asked for exactly this.",
+    {
+      itemKey: z.string().describe("Key of the note itself, not of the item it belongs to"),
+      note:    z.string().describe("The text to add, or the note's new text: HTML, or plain text with a blank line between paragraphs"),
+      mode:    z.enum(["append", "replace"]).optional().default("append").describe("append (default) adds to the end; replace overwrites the whole note"),
+      version: z.number().int().optional().describe("The note's version from zotero_get_notes. Required to replace; checked when given to append"),
+      library: LibrarySchema,
+    },
+    async ({ itemKey, note, mode, version, library }) => {
+      try {
+        const result = await editNote(library, { itemKey, note, mode, version });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }

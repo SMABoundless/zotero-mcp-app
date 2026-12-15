@@ -92,7 +92,7 @@ test("an article gives its notes in full and the annotations on its files, in re
     assert.ok(!result.isError);
     const data = jsonOf<Notes>(result);
     assert.deepEqual(data.notes, [{
-      key: "NOTE0001", parentItem: "ITEM0001", title: "Key points First & foremost. Second.", tags: ["summary"], dateModified: "2026-11-01T09:00:00Z",
+      key: "NOTE0001", parentItem: "ITEM0001", title: "Key points First & foremost. Second.", tags: ["summary"], dateModified: "2026-11-01T09:00:00Z", version: 5,
       content: "Key points\nFirst & foremost.\nSecond.", link: "zotero://select/library/items/NOTE0001",
     }]);
     assert.deepEqual(data.annotations.map(a => [a.key, a.annotationType, a.page, a.pageLabel, a.colorName]), [
