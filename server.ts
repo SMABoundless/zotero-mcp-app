@@ -834,16 +834,16 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.7.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.8.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
     server,
-    "zotero_open",
+    "zotero_view",
     {
-      title: "Open Zotero Library",
+      title: "View Zotero Library",
       description:
-        "Opens the Zotero Library interface for browsing collections, searching items, viewing notes and attachments, " +
+        "Shows the Zotero Library view inside this chat, for browsing collections, searching items, viewing notes and attachments, " +
         "and adding items. Use when the user wants to explore their Zotero library or work visually with a specific collection.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
