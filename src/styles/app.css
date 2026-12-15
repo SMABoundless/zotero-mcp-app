@@ -186,6 +186,16 @@ select.input { width: auto; max-width: 100%; }
   white-space: pre-line; overflow-wrap: anywhere;
 }
 .plain-list { list-style: none; font-size: 0.8125rem; }
+/* The marks a reader made on a file. The bar at the left is the colour they used; the words keep the text colours. */
+.annotations { margin: 4px 0 8px; }
+.annotations .plain-list { margin-top: 6px; }
+.plain-list li.annotation {
+  padding: 6px 10px; margin-bottom: 6px; border-left: 4px solid var(--oa-border-strong);
+  border-radius: 0 var(--oa-radius) var(--oa-radius) 0; background: var(--oa-bg-secondary);
+}
+.annotation-text { color: var(--oa-text-strong); line-height: 1.375rem; white-space: pre-line; }
+.annotation-comment { color: var(--oa-text); line-height: 1.375rem; white-space: pre-line; }
+.annotation-text + .annotation-comment { margin-top: 4px; }
 .plain-list li { padding: 2px 0; overflow-wrap: anywhere; }
 .back { margin-bottom: 10px; }
 

@@ -13,6 +13,7 @@ import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, 
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
 import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
+import { inReadingOrder, MAX_NOTE_CHARS, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
 import { createPacer, inBatches } from "./rate-limit.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
@@ -23,7 +24,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.11.0";
+export const APP_VERSION = "1.12.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -35,7 +36,8 @@ export const INSTRUCTIONS = [
   "Libraries: a tool that takes `library` works on the default library (the user's personal library, \"user\", unless the settings say otherwise) or on the group whose ID is given. " +
     "zotero_status lists the libraries the API key can reach, the value to pass for each, and whether each can be changed.",
   "Finding things: users often organise topics and projects with collections and tags. When exploring a topic, or when a search returns little, " +
-    "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys.",
+    "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
+    "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both.",
   "Changing things: tools whose titles begin with Add, Update, Move, Remove or Undo change the library; the others only read. " +
     "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
     "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.",
@@ -242,18 +244,22 @@ export function simplifyItem(raw: ZoteroItemRaw): SimpleItem {
   };
 }
 
+// The few character references Zotero's note editor writes; "&amp;" is one match like the rest, so "&amp;lt;" stays "&lt;"
+const ENTITIES: Record<string, string> = { "&nbsp;": " ", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&amp;": "&" };
+const ENTITY = /&(?:nbsp|lt|gt|quot|#39|amp);/g;
+
 /** A note's HTML as plain text, with paragraphs kept as lines. */
 export function noteText(html: string, max = 4000): string {
   const text = html
     .replace(/<\s*(br|\/p|\/div|\/li|\/h[1-6])\s*\/?>/gi, "\n")
     .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")
+    .replace(ENTITY, (whole) => ENTITIES[whole])
     .replace(/[ \t]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{2,}/g, "\n").trim();
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 export function noteSnippet(html: string): string {
-  const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const text = html.replace(/<[^>]+>/g, " ").replace(ENTITY, (whole) => ENTITIES[whole]).replace(/\s+/g, " ").trim();
   return text.length > 80 ? text.slice(0, 77) + "..." : text || "(empty note)";
 }
 
@@ -763,6 +769,107 @@ export async function getItem(
   return { item, children, childrenRaw, raw };
 }
 
+// ── Notes and annotations ─────────────────────────────────────────────────────
+
+export interface NotesResult {
+  ok: boolean;
+  message?: string;
+  notes: Note[];
+  /** Highlights, underlines, comments and drawings made in Zotero's reader, in reading order */
+  annotations: Annotation[];
+  /** Keys that were asked for and are not in the library */
+  missing?: string[];
+  /** Keys whose notes did not fit in this answer: ask again with these */
+  nextItemKeys?: string[];
+}
+
+/** Every child of an item, however many there are. */
+async function allChildren(lib: LibrarySpec, itemKey: string): Promise<ZoteroItemRaw[]> {
+  const all: ZoteroItemRaw[] = [];
+  for (let start = 0; ; start += 100) {
+    const { body } = await zoteroFetch(lib, `/items/${itemKey}/children`, { query: { limit: 100, start } });
+    const batch = body as ZoteroItemRaw[];
+    all.push(...batch);
+    if (batch.length < 100) return all;
+  }
+}
+
+/**
+ * The notes and reader annotations that belong to the items given. An article
+ * or book gives its notes and the annotations on its files; a file gives its
+ * annotations; a note or an annotation gives itself. Only reads.
+ */
+export async function getNotes(
+  libInput: LibraryInput | undefined,
+  input: { itemKeys: string[]; format?: "text" | "html" },
+): Promise<NotesResult> {
+  const none = { notes: [], annotations: [] };
+  const keys = [...new Set(input.itemKeys.map(k => k.trim()).filter(Boolean))];
+  if (keys.length === 0) return { ok: false, ...none, message: "Give the keys of the items, files, notes or annotations." };
+  if (keys.length > 50) return { ok: false, ...none, message: `At most 50 keys can be given at once; ${keys.length} were given.` };
+  const lib = resolveLibrary(libInput);
+  const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: keys.join(","), limit: 50 } });
+  const found = new Map((body as ZoteroItemRaw[]).map(i => [i.key, i]));
+
+  const asNote = (raw: ZoteroItemRaw): Note => {
+    const html = String(raw.data.note ?? "");
+    const whole = input.format === "html" ? html : noteText(html, Number.MAX_SAFE_INTEGER);
+    return {
+      key: raw.key,
+      ...(raw.data.parentItem ? { parentItem: raw.data.parentItem } : {}),
+      title: noteSnippet(html),
+      tags: (raw.data.tags ?? []).map(t => t.tag),
+      ...(typeof raw.data.dateModified === "string" ? { dateModified: raw.data.dateModified } : {}),
+      // One note longer than a whole answer is cut, and says so
+      content: whole.length > MAX_NOTE_CHARS ? `${whole.slice(0, MAX_NOTE_CHARS)}… [cut: this note is ${whole.length.toLocaleString("en-US")} characters long]` : whole,
+      link: selectLink(lib, raw.key),
+    };
+  };
+
+  const notes: Note[] = [];
+  const annotations: Annotation[] = [];
+  const missing: string[] = [];
+  let nextItemKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, key] of keys.entries()) {
+    const raw = found.get(key);
+    if (!raw) { missing.push(key); continue; }
+    let itsNotes: ZoteroItemRaw[] = [];
+    let itsAnnotations: ZoteroItemRaw[] = [];
+    if (raw.data.itemType === "note") itsNotes = [raw];
+    else if (raw.data.itemType === "annotation") itsAnnotations = [raw];
+    else if (raw.data.itemType === "attachment") itsAnnotations = (await allChildren(lib, key)).filter(c => c.data.itemType === "annotation");
+    else {
+      const children = await allChildren(lib, key);
+      itsNotes = children.filter(c => c.data.itemType === "note");
+      // Only files that have annotations are asked for them
+      const annotated = children.filter(c => c.data.itemType === "attachment" && (c.meta?.numChildren ?? 0) > 0);
+      itsAnnotations = (await Promise.all(annotated.map(a => allChildren(lib, a.key)))).flat().filter(c => c.data.itemType === "annotation");
+    }
+    const newNotes = itsNotes.filter(n => !seen.has(n.key)).map(asNote);
+    const newAnnotations = inReadingOrder(itsAnnotations.filter(a => !seen.has(a.key)) as RawAnnotation[]).map(a => simplifyAnnotation(a, lib));
+    // What does not fit in one answer is left for the next, but the first item asked for is always answered
+    if (index > 0 && textSize(notes, annotations) + textSize(newNotes, newAnnotations) > MAX_NOTE_CHARS && notes.length + annotations.length > 0) {
+      nextItemKeys = keys.slice(index);
+      break;
+    }
+    for (const n of newNotes) { seen.add(n.key); notes.push(n); }
+    for (const a of newAnnotations) { seen.add(a.key); annotations.push(a); }
+  }
+
+  const said: string[] = [];
+  if (missing.length === keys.length) said.push("None of these items is in the library. Check the keys.");
+  else if (missing.length > 0) said.push(`Not in the library, and left out: ${missing.join(", ")}.`);
+  if (missing.length < keys.length && notes.length + annotations.length === 0) said.push("These items have no notes and no annotations.");
+  if (nextItemKeys.length > 0) said.push(`This answer is full. Ask again with nextItemKeys for the other ${nextItemKeys.length === 1 ? "item" : `${nextItemKeys.length} items`}.`);
+  return {
+    ok: missing.length < keys.length, notes, annotations,
+    ...(missing.length > 0 ? { missing } : {}),
+    ...(nextItemKeys.length > 0 ? { nextItemKeys } : {}),
+    ...(said.length > 0 ? { message: said.join(" ") } : {}),
+  };
+}
+
 export async function getFullText(libInput: LibraryInput | undefined, itemKey: string): Promise<{ content: string; indexedPages?: number; totalPages?: number }> {
   const lib = resolveLibrary(libInput);
   try {
@@ -1247,6 +1354,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
   "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags", "zotero_list_changes", "zotero_status",
+  "zotero_get_notes",
 ]);
 
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo"]);
@@ -1314,6 +1422,7 @@ export function createServer(): McpServer {
         "  zotero_search            — search items; filter by collection, item type and tags; sort",
         "  zotero_list_tags         — the tags in use, most used first",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
+        "  zotero_get_notes         — an item's notes in full, and the highlights and comments made on its PDFs",
         "  zotero_get_fulltext      — extracted PDF text for an attachment",
         "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
         "  zotero_export            — the items as RIS, BibTeX, BibLaTeX, CSL JSON or CSV",
@@ -1433,7 +1542,8 @@ export function createServer(): McpServer {
     server,
     "zotero_get_item",
     "Get a Zotero item",
-    "Fetch one Zotero item and optionally its children (notes + attachments). Useful for reading notes and the full abstract.",
+"Fetch one Zotero item and optionally its children (notes + attachments). Useful for reading notes and the full abstract. " +
+    "Each attachment says how many reader annotations it has; zotero_get_notes returns them.",
     {
       itemKey:      z.string().describe("8-character Zotero item key (e.g. ABCD1234)"),
       withChildren: z.boolean().optional().default(true).describe("Include child notes/attachments"),
@@ -1449,7 +1559,7 @@ export function createServer(): McpServer {
           .map(c => ({ key: c.key, snippet: c.title, text: noteText(noteHtml.get(c.key) ?? ""), tags: c.tags }));
         const attachments = (children ?? [])
           .filter(c => c.itemType === "attachment")
-          .map(c => ({ key: c.key, title: c.title, url: c.url, tags: c.tags }));
+          .map(c => ({ key: c.key, title: c.title, url: c.url, tags: c.tags, annotations: c.numChildren }));
         return { content: [{ type: "text" as const, text: JSON.stringify({
           item,
           notes,
@@ -1458,6 +1568,32 @@ export function createServer(): McpServer {
         }) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── get_notes ────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_get_notes",
+    "Get Zotero notes and annotations",
+    "Get the notes and the reader annotations that belong to items: the user's own highlights, underlines and comments on their PDFs, and the notes they wrote. " +
+    "Give the keys of articles or books (their notes, and the annotations on their files), of files (their annotations), or of notes and annotations themselves. " +
+    "Notes come in full, not cut short as in zotero_get_item. Each annotation has the text marked (`annotationText`), the reader's comment on it (`annotationComment`), " +
+    "its colour, and its page: `page` counts the file's pages from 1, `pageLabel` is the number printed on the page. Annotations come in reading order. " +
+    "Drawings and image selections are listed without their picture. Annotations are not found by zotero_search: start from the item. " +
+    "If the answer has `nextItemKeys`, it was full: call again with those keys.",
+    {
+      itemKeys: z.array(z.string()).min(1).max(50).describe("Keys of items, files, notes or annotations, up to 50"),
+      format:   z.enum(["text", "html"]).optional().default("text").describe("How notes are returned: plain text with lines kept (default), or the HTML Zotero stores"),
+      library:  LibrarySchema,
+    },
+    async ({ itemKeys, format, library }) => {
+      try {
+        const result = await getNotes(library, { itemKeys, format });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );

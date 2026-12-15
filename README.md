@@ -8,6 +8,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_list_collections` — browse the folder tree
 - `zotero_search` — full-library or collection-scoped search, with tag/itemType filters
 - `zotero_get_item` — fetch one item with notes + attachments
+- `zotero_get_notes` — an item's notes in full, and the highlights, underlines and comments made on its PDFs in Zotero's reader, in reading order with their pages
 - `zotero_get_fulltext` — extracted PDF text (when Zotero has indexed the attachment)
 - `zotero_list_libraries` — list configured personal + group libraries
 - `zotero_status` — whether Zotero can be reached, whose key this is, every library the key can reach with what it may do there, and whether undo is recording; lists anything wrong with what to do about it
@@ -38,6 +39,7 @@ The view:
 - The list shows ten items a page, and searches the collection chosen or the whole library.
 - An item opens in full: abstract, DOI and link, tags, notes and attachments, with buttons to copy the DOI and the item key.
 - Tags (several at once, separated by commas) and notes can be added from the item; new items from the form.
+- A file with annotations has a "Show annotations" button, which lists each highlight and comment with its colour and page.
 - It follows the house style shared with the author's other MCP apps, with a dark red accent, in light and dark. Every text colour meets WCAG AA contrast; a test checks it.
 
 This is an unofficial app. It is not made or endorsed by Zotero.
@@ -190,12 +192,18 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "Add this article to Zotero: [paste citation]."
 > Claude calls `zotero_create_item` with the parsed fields.
 
+**Read your own notes and highlights**
+> "What did I highlight in the Kucsko paper, and what did I write about it?"
+> "Summarise my annotations across the items in 'Thesis › Chapter 2'."
+> Claude calls `zotero_get_notes` with the items' keys. Annotations come from Zotero's reader and reach the app once Zotero has synced them.
+
 **Annotate with notes/tags**
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
 ## Notes
 
 - Full-text endpoints only return content if Zotero has run its indexer on the attachment — that happens automatically in the Zotero desktop/web clients.
+- Annotations are read, never written. Drawings and image selections are listed without their picture. Each annotation and note carries a `zotero://` link that opens it in the Zotero program on a computer that has it. A page is given twice: `page` counts the file's pages from 1, and `pageLabel` is the number printed on the page.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
 - The app keeps to the pace Zotero asks of its clients: at most four requests at a time, and at most 50 items in one write. When Zotero asks it to wait (a `Backoff` header, or a `429` or `503` reply with `Retry-After`), it waits and sends the request again, up to three times and 20 seconds in all. If Zotero asks for longer than that, the tool stops and says how long to wait, and nothing more is sent until that time is up.
 - Attachments are excluded from search results by default; pass `includeAttachments: true` (via the tool) or `itemType: "attachment"` if you need them.
@@ -210,7 +218,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 136 tests; none of them contacts Zotero or a lookup service
+npm test                          # 145 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -234,6 +242,7 @@ zotero-mcp-app/
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
+├── notes.ts             # notes and reader annotations as a tool returns them, and links into the Zotero program
 ├── mcp-app.html         # view entry (bundled by Vite into one file)
 ├── src/mcp-app.tsx      # the view (React)
 ├── src/lib.ts           # the view's pure helpers
