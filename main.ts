@@ -5,6 +5,7 @@ import type { NextFunction, Request, Response } from "express";
 import { accessSettings, isAllowed, presentedToken } from "./auth.js";
 import { describeFullTextConfig, fullTextConfig } from "./full-text.js";
 import {
+  changeLogFile,
   createServer,
   listCollections,
   searchItems,
@@ -20,6 +21,14 @@ import {
   const fullText = fullTextConfig();
   for (const warning of fullText.warnings) console.error(warning);
   if (fullText.mode !== "libkey" || fullText.libraryId) console.error(describeFullTextConfig(fullText));
+}
+
+// Where changes are recorded for undo is said when it is not the usual place, or when it is off
+{
+  const setting = (process.env.ZOTERO_CHANGE_LOG ?? "").trim();
+  const file = changeLogFile();
+  if (!file) console.error("Undo is off (ZOTERO_CHANGE_LOG): changes to the library are made without a record.");
+  else if (setting) console.error(`Changes to the library are recorded for undo in ${file}`);
 }
 
 function setCors(res: Response): void {

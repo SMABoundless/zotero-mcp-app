@@ -24,6 +24,10 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_remove_tags` — take tags off an item
 - `zotero_get_template` — get the blank schema for an item type
 
+**Undo**
+- `zotero_list_changes` — the changes this app has made, newest first, with values before and after and the id that undoes each
+- `zotero_undo` — reverse a change: the most recent one still in effect, or one chosen by its id; see "Undo" below
+
 **View**
 - `zotero_view` — opens a view inside the chat with the collection tree, search, item detail and an add-item form
 
@@ -65,6 +69,7 @@ ZOTERO_USER_ID=1234567
 ZOTERO_GROUP_IDS=9876543,5555555     # optional
 ZOTERO_DEFAULT_LIBRARY=user          # or a group ID
 MCP_AUTH_TOKEN=                      # optional; see "Who can reach the server"
+ZOTERO_CHANGE_LOG=                   # optional; see "Undo"
 ```
 
 ### 3. Install + run
@@ -95,6 +100,33 @@ The server can read and change your library, so over HTTP it is closed by defaul
 | set (16 characters or more) | Any computer, but every request to `/mcp` and `/api` must carry the secret, as `Authorization: Bearer <secret>` or `?key=<secret>` |
 
 `/health` answers without the secret and says only that the server is running. The stdio mode used by Claude Desktop is not affected.
+
+## Undo
+
+Zotero's Web API has no undo, so the app keeps its own. Every tool that changes a library writes down what it did, with the values before and after, and answers with a `changeId`. `zotero_undo` reverses a change from that record:
+
+| The change | What undo does |
+|---|---|
+| Fields or creators edited (`zotero_update_item`) | Puts the earlier values back |
+| Tags added or removed | Takes off what was added, puts back what was removed; a tag Zotero made from the source's keywords stays that kind |
+| Items added to or taken out of collections (`zotero_move_items`) | Puts each item back where it was |
+| An item or note added (`zotero_create_item`, `zotero_add_by_identifier`, `zotero_add_note`) | Moves it to Zotero's trash, where it can be restored. Nothing is ever deleted for good |
+| An undo | Puts the change back: give the undo's own `changeId` |
+
+- With no `changeId`, `zotero_undo` reverses the most recent change still in effect. Calling it again goes one change further back.
+- Only what the change did is reversed, and only where the item is still as the change left it. A field edited again since, in Zotero or anywhere else, is left alone and reported, never overwritten.
+- `preview: true` reports what would be reversed without changing anything.
+- Changes made in the view are recorded too, because the view uses the same tools.
+
+**What undo covers.** The record is a file on the computer the server runs on: `changes.jsonl` in the app's folder, beside `.env`. So undo covers changes made through this app on this computer. It does not cover changes made in Zotero itself, or by a copy of the app running somewhere else (a hosted server keeps its own record, which is lost when the host replaces its disk). If the file is lost, the changes stay but can no longer be undone here.
+
+| `ZOTERO_CHANGE_LOG` | Where changes are recorded |
+|---|---|
+| not set | `changes.jsonl` in the app's folder |
+| a path | That file. `~/` is your home folder; any other relative path starts at the app's folder |
+| `off` | Nowhere: changes are made without undo |
+
+The record holds titles and field values from your library, so it is readable only by you and is left out of Git. It never holds the API key. If the record cannot be written, a tool refuses to change anything and says why, so that no change is made that could not be undone.
 
 ## Full-text links
 
@@ -137,6 +169,11 @@ Each item with a DOI has a "Full text" link that sends the reader to a copy thro
 
 Nothing here deletes an item. An edit is refused if the item was changed somewhere else after it was read.
 
+**Undo a change**
+> "Undo that."
+> "What have you changed in my library today? Undo the tag you removed from the Lovelace article."
+> Claude calls `zotero_undo`, or `zotero_list_changes` to find the change first, and says what was put back and what was left alone.
+
 **Cite your sources**
 > "Give me an APA reference list for the items in my 'Thesis' collection."
 > "How do I cite item `ABCD1234` in Chicago style?"
@@ -163,12 +200,12 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
 - A failed tool call is marked as an error, so the model does not mistake it for a result.
-- Each tool tells the host whether it only reads or also writes. The three writing tools add to the library; none deletes or overwrites.
+- Each tool tells the host whether it only reads or also writes, and whether it alters what is already there. None deletes: undoing an addition moves the item to Zotero's trash.
 
 ## Checking your work
 
 ```bash
-npm test                          # 98 tests; none of them contacts Zotero or a lookup service
+npm test                          # 118 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -187,6 +224,7 @@ zotero-mcp-app/
 ├── auth.ts              # who may reach the HTTP server
 ├── cite.ts              # takes apart the formatted references Zotero returns
 ├── edit.ts              # works out a change to an item before anything is sent
+├── changes.ts           # the record of changes the app has made, and how each is reversed
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID

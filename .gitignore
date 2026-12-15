@@ -4,3 +4,5 @@ dist/
 .env.local
 .DS_Store
 *.log
+# The app's record of its changes, for undo: holds titles and field values from the library
+changes.jsonl

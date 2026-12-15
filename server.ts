@@ -8,6 +8,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
+import { appendChange, changeLogPath, checkWritable, describeSteps, lastUndoable, newChangeId, planUndo, readChanges, statuses, type Change, type ChangeStatus, type Step, type TagRef } from "./changes.js";
 import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
@@ -16,6 +17,8 @@ import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
   : path.join(import.meta.dirname, "dist");
+// The folder that holds the app's settings, whether this runs from source or from dist
+const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.dirname) : import.meta.dirname;
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 
@@ -55,17 +58,20 @@ export function listConfiguredLibraries(): Array<{ type: "user" | "group"; id: s
 // group that cannot be read keeps its number.
 const groupNames = new Map<string, string>();
 
+async function learnGroupName(id: string): Promise<void> {
+  if (groupNames.has(id)) return;
+  try {
+    const { body } = await zoteroFetch({ type: "group", id }, "");
+    const name = (body as { data?: { name?: unknown } }).data?.name;
+    if (typeof name === "string" && name.trim()) groupNames.set(id, name.trim());
+  } catch {
+    // keep the number
+  }
+}
+
 export async function listLibraries(): Promise<Array<{ type: "user" | "group"; id: string; label: string }>> {
   const libs = listConfiguredLibraries();
-  await Promise.all(libs.filter(l => l.type === "group" && !groupNames.has(l.id)).map(async l => {
-    try {
-      const { body } = await zoteroFetch({ type: "group", id: l.id }, "");
-      const name = (body as { data?: { name?: unknown } }).data?.name;
-      if (typeof name === "string" && name.trim()) groupNames.set(l.id, name.trim());
-    } catch {
-      // keep the number
-    }
-  }));
+  await Promise.all(libs.filter(l => l.type === "group").map(l => learnGroupName(l.id)));
   return libs.map(l => (l.type === "group" && groupNames.has(l.id) ? { ...l, label: groupNames.get(l.id)! } : l));
 }
 
@@ -225,6 +231,244 @@ export function noteSnippet(html: string): string {
   return text.length > 80 ? text.slice(0, 77) + "..." : text || "(empty note)";
 }
 
+// ── The change log ────────────────────────────────────────────────────────────
+//
+// Zotero's Web API has no undo, so every tool that changes a library writes
+// down what it did (changes.ts), and zotero_undo reverses it from that record.
+
+/** Where changes are recorded; null when the record is switched off. */
+export const changeLogFile = (): string | null => changeLogPath(process.env, APP_DIR);
+
+/**
+ * Called before anything is changed. A change that could not be recorded could
+ * not be undone, so it is not made. Does nothing when the record is switched off.
+ */
+async function requireChangeLog(): Promise<void> {
+  const file = changeLogFile();
+  if (!file) return;
+  try {
+    await checkWritable(file);
+  } catch (e) {
+    throw new Error(`Nothing was changed, because the change could not be recorded for undo: the change log at ${file} cannot be written (${errMsg(e)}). ` +
+      `Set ZOTERO_CHANGE_LOG to a file that can be written, or to "off" to make changes without undo.`);
+  }
+}
+
+/** What a tool that changed something adds to its answer */
+export interface Recorded {
+  /** The id zotero_undo takes to reverse this change */
+  changeId?: string;
+  /** Set when the change was made but could not be recorded */
+  not_recorded?: string;
+}
+
+async function recordChange(lib: LibrarySpec, tool: string, summary: string, steps: Step[], undo?: { undoes: string; partial: boolean }): Promise<Recorded> {
+  const file = changeLogFile();
+  if (!file) return {};
+  const change: Change = {
+    id: newChangeId(), at: new Date().toISOString(), tool, library: { type: lib.type, id: lib.id }, summary, steps,
+    ...(undo ? { undoes: undo.undoes, ...(undo.partial ? { partial: true } : {}) } : {}),
+  };
+  try {
+    await appendChange(file, change);
+    return { changeId: change.id };
+  } catch (e) {
+    return { not_recorded: `This change was made, but it could not be written to the change log (${errMsg(e)}), so zotero_undo cannot reverse it.` };
+  }
+}
+
+/** A title inside a sentence */
+const named = (title: string): string => `“${title.length > 80 ? `${title.slice(0, 79)}…` : title}”`;
+
+const COVERS = "Only changes made through this app on this computer are recorded. Changes made in Zotero itself, or by this app running somewhere else, are not listed and cannot be undone here.";
+
+async function libraryName(lib: Change["library"]): Promise<string> {
+  if (lib.type === "user") return "My Library";
+  await learnGroupName(lib.id);
+  return groupNames.has(lib.id) ? `${groupNames.get(lib.id)} (group ${lib.id})` : `Group ${lib.id}`;
+}
+
+export interface ChangeLine {
+  changeId: string;
+  /** When it was made */
+  at: string;
+  tool: string;
+  library: string;
+  summary: string;
+  /** in effect, undone, or partly undone */
+  status: ChangeStatus;
+  /** For an undo: the change it reversed */
+  undoes?: string;
+  /** Each item touched and what happened to it, with values before and after */
+  what: string[];
+}
+
+export interface ChangeList {
+  ok: boolean;
+  message?: string;
+  /** The newest first */
+  changes: ChangeLine[];
+  /** How many changes are recorded, or how many touched the item asked about */
+  total: number;
+  covers: string;
+}
+
+/** The changes the app has recorded, the newest first. Reads only the app's own record. */
+export async function listChanges(input: { limit?: number; itemKey?: string } = {}): Promise<ChangeList> {
+  const file = changeLogFile();
+  if (!file) return { ok: false, changes: [], total: 0, covers: COVERS, message: "The change log is switched off (ZOTERO_CHANGE_LOG=off), so changes are not recorded and cannot be undone." };
+  const { changes, unreadable } = await readChanges(file);
+  const status = statuses(changes);
+  const itemKey = input.itemKey?.trim();
+  const wanted = itemKey ? changes.filter(c => c.steps.some(s => s.itemKey === itemKey)) : changes;
+  const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+  const lines: ChangeLine[] = [];
+  for (const c of [...wanted].reverse().slice(0, limit)) {
+    lines.push({
+      changeId: c.id, at: c.at, tool: c.tool, library: await libraryName(c.library), summary: c.summary,
+      status: status.get(c.id) ?? "in effect", ...(c.undoes ? { undoes: c.undoes } : {}), what: describeSteps(c.steps),
+    });
+  }
+  const said: string[] = [];
+  if (wanted.length === 0) said.push(itemKey ? `No recorded change touched item ${itemKey}.` : "No changes have been recorded yet.");
+  if (unreadable > 0) said.push(`${unreadable} ${unreadable === 1 ? "line" : "lines"} of the change log could not be read and ${unreadable === 1 ? "was" : "were"} left out.`);
+  return { ok: true, changes: lines, total: wanted.length, covers: COVERS, ...(said.length > 0 ? { message: said.join(" ") } : {}) };
+}
+
+export interface UndoResult extends Recorded {
+  ok: boolean;
+  message: string;
+  /** True when nothing was changed because only a preview was asked for */
+  preview?: boolean;
+  /** The change that was, or would be, reversed */
+  undid?: { changeId: string; at: string; tool: string; summary: string; library: string };
+  /** What was put back, item by item */
+  reversed: string[];
+  /** Parts that needed nothing, because they were already as they had been */
+  unchanged: string[];
+  /** Parts that were left alone, and why */
+  not_undone: { itemKey: string; what: string; reason: string }[];
+}
+
+const inFifties = <T>(list: T[]): T[][] => Array.from({ length: Math.ceil(list.length / 50) }, (_, i) => list.slice(i * 50, i * 50 + 50));
+
+/** An undo's own line in the record: undoing an undo puts the change back. */
+const undoSummary = (summary: string): string =>
+  summary.startsWith("Undid: ") ? `Redid: ${summary.slice(7)}` : summary.startsWith("Redid: ") ? `Undid: ${summary.slice(7)}` : `Undid: ${summary}`;
+
+/**
+ * Reverses one recorded change: the newest that still stands, or the one named.
+ * Fields, tags and collections are put back as they were, and an item the app
+ * added is moved to the trash, never deleted. Only what the change did is
+ * reversed, and only where the item is still as the change left it. The undo
+ * is recorded as a change too, so it can itself be undone.
+ */
+export async function undoChange(input: { changeId?: string; preview?: boolean } = {}): Promise<UndoResult> {
+  const none = { reversed: [], unchanged: [], not_undone: [] };
+  const file = changeLogFile();
+  if (!file) return { ok: false, ...none, message: "The change log is switched off (ZOTERO_CHANGE_LOG=off), so there is no record to undo from." };
+  const { changes } = await readChanges(file);
+  const status = statuses(changes);
+  const wanted = input.changeId?.trim();
+  const target = wanted ? changes.find(c => c.id === wanted) : lastUndoable(changes);
+  if (!target) {
+    return { ok: false, ...none, message: wanted ? `No recorded change has the id ${wanted}. Use zotero_list_changes to see the changes and their ids.`
+      : changes.length === 0 ? "There is nothing to undo: no changes have been recorded yet."
+      : "There is nothing left to undo: no recorded change is still in effect. To put a change back, undo its undo by giving that changeId (see zotero_list_changes)." };
+  }
+  const lib: LibrarySpec = target.library;
+  const undid = { changeId: target.id, at: target.at, tool: target.tool, summary: target.summary, library: await libraryName(target.library) };
+  if (status.get(target.id) === "undone") {
+    const by = [...changes].reverse().find(c => c.undoes === target.id && !c.partial && status.get(c.id) === "in effect");
+    return { ok: false, ...none, undid, message: `This change has already been undone${by ? ` (by ${by.id})` : ""}. To put it back, undo that undo by giving its changeId.` };
+  }
+
+  // The items as they are now, the trash included: an item this app added may have been moved there since
+  const keys = [...new Set(target.steps.map(s => s.itemKey))];
+  const items = new Map<string, ZoteroItemRaw>();
+  for (const chunk of inFifties(keys)) {
+    const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: chunk.join(","), includeTrashed: 1, limit: 50 } });
+    for (const raw of body as ZoteroItemRaw[]) items.set(raw.key, raw);
+  }
+  // An item can only be put back in a collection that is still there
+  const putBackIn = [...new Set(target.steps.flatMap(s => (s.kind === "collections" ? s.removed : [])))];
+  let collections: Set<string> | null = null;
+  if (putBackIn.length > 0) {
+    collections = new Set();
+    for (const chunk of inFifties(putBackIn)) {
+      const { body } = await zoteroFetch(lib, "/collections", { query: { collectionKey: chunk.join(","), limit: 100 } });
+      for (const c of body as ZoteroCollection[]) collections.add(c.key);
+    }
+  }
+
+  const unchanged: string[] = [];
+  const not_undone: UndoResult["not_undone"] = [];
+  const writes: Array<Record<string, unknown> & { key: string; version: number }> = [];
+  const doneFor = new Map<string, Step[]>();
+  for (const key of keys) {
+    const raw = items.get(key);
+    if (!raw) { not_undone.push({ itemKey: key, what: "item", reason: "it is no longer in the library" }); continue; }
+    // The last thing done to an item is the first put back
+    let data: Record<string, unknown> = { ...raw.data };
+    const patch: Record<string, unknown> = {};
+    const done: Step[] = [];
+    for (const step of target.steps.filter(s => s.itemKey === key).reverse()) {
+      const plan = planUndo(step, data, collections);
+      Object.assign(patch, plan.patch);
+      data = { ...data, ...plan.patch };
+      if (plan.done) done.push(plan.done);
+      unchanged.push(...plan.already.map(a => `${key}: ${a}`));
+      not_undone.push(...plan.skipped.map(sk => ({ itemKey: key, ...sk })));
+    }
+    if (done.length > 0) { writes.push({ key, version: raw.version, ...patch }); doneFor.set(key, done); }
+  }
+  const planned = (): Step[] => keys.flatMap(k => doneFor.get(k) ?? []);
+  const notUndoneText = (): string => not_undone.map(n => `${n.itemKey} ${n.what}: ${n.reason}`).join("; ");
+
+  if (input.preview) {
+    const steps = planned();
+    return {
+      ok: true, preview: true, undid, reversed: describeSteps(steps, 50), unchanged, not_undone,
+      message: `Nothing has been changed yet. Undoing “${target.summary}” would reverse ${steps.length} of its ${target.steps.length} ${target.steps.length === 1 ? "part" : "parts"}.` +
+        (not_undone.length > 0 ? ` Would be left alone: ${notUndoneText()}.` : ""),
+    };
+  }
+
+  if (writes.length > 0) {
+    await requireChangeLog();
+    for (const chunk of inFifties(writes)) {
+      // Each item carries the version it was just read at, so an edit made at the same moment is refused, not overwritten
+      const { body: answer } = await zoteroFetch(lib, "/items", { method: "POST", body: chunk });
+      const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
+      for (const [index, why] of Object.entries(refused)) {
+        const key = chunk[Number(index)]?.key;
+        if (!key) continue;
+        doneFor.delete(key);
+        not_undone.push({ itemKey: key, what: "item", reason: why.code === 412 ? "it was changed somewhere else at the same moment; try the undo again" : why.message ?? "Zotero refused the change" });
+      }
+    }
+  }
+
+  const steps = planned();
+  const partial = not_undone.length > 0;
+  if (steps.length === 0 && partial) {
+    return { ok: false, undid, ...none, unchanged, not_undone,
+      message: `Nothing was undone. ${notUndoneText()}. To undo an earlier change instead, give its changeId (see zotero_list_changes).` };
+  }
+  // With nothing left to reverse the change is still marked undone, so the next undo moves on to the one before it
+  const recorded = await recordChange(lib, "zotero_undo", undoSummary(target.summary), steps, { undoes: target.id, partial });
+  const trashed = steps.filter(s => s.kind === "trashed").length;
+  const said = [
+    steps.length === 0 ? `Nothing needed changing: everything “${target.summary}” did is already as it was before. It is now marked as undone.`
+      // "Undid: …" for a change, "Redid: …" when it was an undo that was reversed
+      : partial ? `Partly undone: “${target.summary}”.` : `${undoSummary(target.summary)}.`,
+    trashed > 0 ? `${trashed === 1 ? "The item is" : `${trashed} items are`} now in Zotero's trash, and can be restored from there.` : "",
+    partial ? `Not undone: ${notUndoneText()}.` : "",
+    recorded.changeId ? `To put the change back, undo this undo (changeId ${recorded.changeId}).` : "",
+  ];
+  return { ok: !partial, undid, reversed: describeSteps(steps, 50), unchanged, not_undone, ...recorded, message: said.filter(Boolean).join(" ") };
+}
+
 // ── Public API helpers (callable from main.ts + UI) ───────────────────────────
 
 export async function listCollections(libInput?: LibraryInput): Promise<ZoteroCollection[]> {
@@ -364,6 +608,7 @@ export async function createItems(
   items: Array<Record<string, unknown>>,
 ): Promise<{ successful: Record<string, ZoteroItemRaw>; failed: Record<string, { code: number; message: string }>; unchanged: Record<string, unknown> }> {
   const lib = resolveLibrary(libInput);
+  await requireChangeLog();
   const { body } = await zoteroFetch(lib, `/items`, { method: "POST", body: items });
   const j = body as {
     successful: Record<string, ZoteroItemRaw>;
@@ -433,7 +678,7 @@ async function findExisting(lib: LibrarySpec, found: FoundItem): Promise<SimpleI
 
 const KIND_NAME: Record<Identifier["kind"], string> = { doi: "DOI", isbn: "ISBN", pmid: "PubMed ID" };
 
-export interface AddByIdentifierResult {
+export interface AddByIdentifierResult extends Recorded {
   ok: boolean;
   /** preview: found, not saved. created: saved. duplicate: already there, not saved. not_found and invalid: nothing to save. */
   status: "preview" | "created" | "duplicate" | "not_found" | "invalid";
@@ -479,10 +724,10 @@ export async function addByIdentifier(
   const firstKey = Object.keys(result.successful)[0];
   if (!firstKey) throw new Error(Object.values(result.failed)[0]?.message ?? "Zotero did not accept the item.");
   const created = simplifyItem(result.successful[firstKey]);
-  return { ok: true, status: "created", ...base, item: created, existing, message: `Added “${created.title}” from ${found.source} (item ${created.key}).` };
+  const recorded = await recordChange(lib, "zotero_add_by_identifier", `Added ${named(created.title)} from ${found.source}`, [{ kind: "created", itemKey: created.key, title: created.title }]);
+  return { ok: true, status: "created", ...base, item: created, existing, ...recorded, message: `Added “${created.title}” from ${found.source} (item ${created.key}).` };
 }
 
-// Fetch existing tags on an item so we can merge when patching (additive writes)
 // ── Citations and bibliographies ─────────────────────────────────────────────
 
 export interface CiteResult {
@@ -635,7 +880,7 @@ export async function exportItems(
 const changedElsewhere = (e: unknown): boolean => /Zotero API 412/.test(errMsg(e));
 const CHANGED_ELSEWHERE = "This item was changed somewhere else since it was read, so nothing was saved. Open it again and repeat the change.";
 
-export interface UpdateResult {
+export interface UpdateResult extends Recorded {
   ok: boolean;
   message: string;
   key: string;
@@ -670,6 +915,7 @@ export async function updateItem(
       message: plan.rejected.length > 0 ? `Nothing was changed. ${plan.rejected.map(r => `${r.field}: ${r.reason}`).join("; ")}.` : "Nothing to change: the item already has these values.",
     };
   }
+  await requireChangeLog();
   try {
     await zoteroFetch(lib, `/items/${itemKey}`, { method: "PATCH", body: plan.patch, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } });
   } catch (e) {
@@ -678,13 +924,19 @@ export async function updateItem(
   }
   const after = (await zoteroFetch(lib, `/items/${itemKey}`)).body as ZoteroItemRaw;
   const names = plan.changed.map(c => c.field).join(", ");
+  // The values are recorded as Zotero holds them, before and after, so undo can tell whether a field was edited again
+  const stored = (data: ZoteroItemRaw["data"], field: string): unknown => data[field] ?? (field === "creators" ? [] : "");
+  const title = simplifyItem(raw).title;
+  const recorded = await recordChange(lib, "zotero_update_item", `Changed ${names} of ${named(title)}`, [{
+    kind: "fields", itemKey, title, changes: plan.changed.map(c => ({ field: c.field, from: stored(raw.data, c.field), to: stored(after.data, c.field) })),
+  }]);
   return {
-    ok: true, ...base, item: simplifyItem(after),
+    ok: true, ...base, item: simplifyItem(after), ...recorded,
     message: `Changed ${names}.${plan.rejected.length > 0 ? ` Not changed: ${plan.rejected.map(r => `${r.field} (${r.reason})`).join("; ")}.` : ""}`,
   };
 }
 
-export interface MoveResult {
+export interface MoveResult extends Recorded {
   ok: boolean;
   message: string;
   /** Items whose collections changed, and how */
@@ -736,7 +988,9 @@ export async function moveItems(
     moved.push({ key, title: simplifyItem(raw).title, added: plan.added, removed: plan.removed });
   }
 
+  let recorded: Recorded = {};
   if (writes.length > 0) {
+    await requireChangeLog();
     // Each item carries the version it was read at, so one changed elsewhere is refused, not overwritten
     const { body: answer } = await zoteroFetch(lib, "/items", { method: "POST", body: writes });
     const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
@@ -746,6 +1000,11 @@ export async function moveItems(
       failed.push({ key, message: why.code === 412 ? CHANGED_ELSEWHERE : why.message ?? "Zotero refused the change." });
       moved.splice(moved.findIndex(m => m.key === key), 1);
     }
+    if (moved.length > 0) {
+      recorded = await recordChange(lib, "zotero_move_items",
+        `Changed the collections of ${moved.length === 1 ? named(moved[0].title) : `${moved.length} items`}`,
+        moved.map(m => ({ kind: "collections" as const, itemKey: m.key, title: m.title, added: m.added, removed: m.removed })));
+    }
   }
 
   const said: string[] = [];
@@ -753,45 +1012,54 @@ export async function moveItems(
   if (unchanged.length > 0) said.push(`${unchanged.length} already there`);
   if (failed.length > 0) said.push(`${failed.length} not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}`);
   if (not_found.length > 0) said.push(`not in the library: ${not_found.join(", ")}`);
-  return { ok: failed.length === 0 && not_found.length < keys.length, moved, unchanged, failed, not_found, message: said.join("; ") + "." };
+  return { ok: failed.length === 0 && not_found.length < keys.length, moved, unchanged, failed, not_found, ...recorded, message: said.join("; ") + "." };
 }
 
 /** Takes tags off an item. A tag the item does not have is ignored. */
-export async function removeTags(libInput: LibraryInput | undefined, itemKey: string, tags: string[]): Promise<{ removed: string[]; allTags: string[] }> {
+export async function removeTags(libInput: LibraryInput | undefined, itemKey: string, tags: string[]): Promise<{ removed: string[]; allTags: string[] } & Recorded> {
   const lib = resolveLibrary(libInput);
-  const { version, tags: existing } = await fetchItemVersionAndTags(lib, itemKey);
+  const { raw, tags: existing } = await fetchItemAndTags(lib, itemKey);
   const unwanted = new Set(tags.map(t => t.trim()).filter(Boolean));
-  const kept = existing.filter(t => !unwanted.has(t));
-  const removed = existing.filter(t => unwanted.has(t));
-  if (removed.length === 0) return { removed: [], allTags: existing };
+  // Each tag is kept as Zotero stores it, so one it added from the source's keywords stays that kind
+  const kept = existing.filter(t => !unwanted.has(t.tag));
+  const removed = existing.filter(t => unwanted.has(t.tag));
+  if (removed.length === 0) return { removed: [], allTags: existing.map(t => t.tag) };
+  await requireChangeLog();
   try {
     await zoteroFetch(lib, `/items/${itemKey}`, {
-      method: "PATCH", body: { tags: kept.map(tag => ({ tag })) }, extraHeaders: { "If-Unmodified-Since-Version": String(version) },
+      method: "PATCH", body: { tags: kept }, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) },
     });
   } catch (e) {
     throw changedElsewhere(e) ? new Error(CHANGED_ELSEWHERE) : e;
   }
-  return { removed, allTags: kept };
+  const title = simplifyItem(raw).title;
+  const recorded = await recordChange(lib, "zotero_remove_tags", `Removed the ${removed.length === 1 ? "tag" : "tags"} ${removed.map(t => t.tag).join(", ")} from ${named(title)}`,
+    [{ kind: "tags", itemKey, title, added: [], removed }]);
+  return { removed: removed.map(t => t.tag), allTags: kept.map(t => t.tag), ...recorded };
 }
 
-async function fetchItemVersionAndTags(lib: LibrarySpec, itemKey: string): Promise<{ version: number; tags: string[] }> {
+async function fetchItemAndTags(lib: LibrarySpec, itemKey: string): Promise<{ raw: ZoteroItemRaw; tags: TagRef[] }> {
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
   const raw = body as ZoteroItemRaw;
-  return { version: raw.version, tags: (raw.data.tags ?? []).map(t => t.tag) };
+  return { raw, tags: raw.data.tags ?? [] };
 }
 
-export async function addTags(libInput: LibraryInput | undefined, itemKey: string, newTags: string[]): Promise<{ added: string[]; allTags: string[] }> {
+export async function addTags(libInput: LibraryInput | undefined, itemKey: string, newTags: string[]): Promise<{ added: string[]; allTags: string[] } & Recorded> {
   const lib = resolveLibrary(libInput);
-  const { version, tags: existing } = await fetchItemVersionAndTags(lib, itemKey);
-  const merged = [...new Set([...existing, ...newTags.map(t => t.trim()).filter(Boolean)])];
-  const added  = merged.filter(t => !existing.includes(t));
-  if (!added.length) return { added: [], allTags: existing };
+  const { raw, tags: existing } = await fetchItemAndTags(lib, itemKey);
+  const have = new Set(existing.map(t => t.tag));
+  const added: TagRef[] = [...new Set(newTags.map(t => t.trim()).filter(Boolean))].filter(t => !have.has(t)).map(tag => ({ tag }));
+  if (!added.length) return { added: [], allTags: existing.map(t => t.tag) };
+  await requireChangeLog();
   await zoteroFetch(lib, `/items/${itemKey}`, {
     method: "PATCH",
-    body:   { tags: merged.map(tag => ({ tag })) },
-    extraHeaders: { "If-Unmodified-Since-Version": String(version) },
+    body:   { tags: [...existing, ...added] },
+    extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) },
   });
-  return { added, allTags: merged };
+  const title = simplifyItem(raw).title;
+  const recorded = await recordChange(lib, "zotero_add_tags", `Added the ${added.length === 1 ? "tag" : "tags"} ${added.map(t => t.tag).join(", ")} to ${named(title)}`,
+    [{ kind: "tags", itemKey, title, added, removed: [] }]);
+  return { added: added.map(t => t.tag), allTags: [...existing, ...added].map(t => t.tag), ...recorded };
 }
 
 // ── Tool input schemas (shared between tool + REST) ───────────────────────────
@@ -802,13 +1070,14 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 // ── Registering a tool ────────────────────────────────────────────────────────
 
 // Tools that only read. Of the others, most only add; the ones in CHANGING_TOOLS alter what is
-// already there (a field's value, an item's collections or tags). None deletes an item.
+// already there (a field's value, an item's collections or tags). None deletes an item: undoing
+// an addition moves the item to Zotero's trash.
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
-  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags",
+  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags", "zotero_list_changes",
 ]);
 
-const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags"]);
+const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo"]);
 
 /** Registers a tool from its fields, and tells the host whether it reads or writes. */
 function addTool<Shape extends z.ZodRawShape>(
@@ -834,7 +1103,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.8.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.9.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -871,6 +1140,8 @@ export function createServer(): McpServer {
         "  zotero_remove_tags       — take tags off an item",
         "  zotero_update_item       — change an item's fields (title, authors, date, ...)",
         "  zotero_move_items        — add items to collections, or take them out",
+        "  zotero_list_changes      — the changes this app has made, newest first, each with its changeId",
+        "  zotero_undo              — reverse a change this app made (the latest, or one by changeId)",
       ].join("\n") }],
     }),
   );
@@ -1047,10 +1318,13 @@ export function createServer(): McpServer {
         const firstKey = Object.keys(result.successful)[0];
         if (firstKey) {
           const created = result.successful[firstKey];
+          const simple = simplifyItem(created);
+          const recorded = await recordChange(resolveLibrary(library), "zotero_create_item", `Added ${named(simple.title)}`, [{ kind: "created", itemKey: created.key, title: simple.title }]);
           return { content: [{ type: "text" as const, text: JSON.stringify({
             ok: true,
             key: created.key,
-            item: simplifyItem(created),
+            item: simple,
+            ...recorded,
           }) }] };
         }
         const firstFail = Object.values(result.failed)[0];
@@ -1117,10 +1391,9 @@ export function createServer(): McpServer {
         const result = await createItems(library, [payload]);
         const firstKey = Object.keys(result.successful)[0];
         if (firstKey) {
-          return { content: [{ type: "text" as const, text: JSON.stringify({
-            ok: true,
-            key: result.successful[firstKey].key,
-          }) }] };
+          const key = result.successful[firstKey].key;
+          const recorded = await recordChange(resolveLibrary(library), "zotero_add_note", `Added a note to item ${parentItemKey}`, [{ kind: "created", itemKey: key, title: noteSnippet(note) }]);
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true, key, ...recorded }) }] };
         }
         const firstFail = Object.values(result.failed)[0];
         return { content: [{ type: "text" as const, text: JSON.stringify({
@@ -1179,7 +1452,7 @@ export function createServer(): McpServer {
     "zotero_update_item",
     "Change fields of an existing Zotero item: title, date, abstractNote, publicationTitle, volume, pages, DOI, url, extra and so on, and its creators. " +
     "This overwrites the present values, so say what will change and get the user's go-ahead first, unless they asked for exactly this change. " +
-    "Only the fields given are touched. The answer lists each field's value before and after (`changed`), so the change can be reported and undone. " +
+    "Only the fields given are touched. The answer lists each field's value before and after (`changed`), and a `changeId` that zotero_undo takes to put them back. " +
     "Field names are Zotero's (see zotero_get_template or the `raw` part of zotero_get_item). An empty string clears a field. " +
     "Tags and collections are not changed here: use zotero_add_tags, zotero_remove_tags and zotero_move_items. The item's type cannot be changed.",
     {
@@ -1221,6 +1494,52 @@ export function createServer(): McpServer {
     async ({ itemKeys, addTo, removeFrom, library }) => {
       try {
         const result = await moveItems(library, { itemKeys, addTo, removeFrom });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── list_changes ─────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_list_changes",
+    "List the changes this app has made to Zotero libraries, the newest first: what each did, to which items, with values before and after, " +
+    "whether it is still in effect, and the changeId that zotero_undo takes. " +
+    "Only changes made through this app on this computer are recorded: changes made in Zotero itself, or by this app running somewhere else, are not. " +
+    "Reads the app's own record; nothing is asked of Zotero.",
+    {
+      itemKey: z.string().optional().describe("Only changes that touched this item"),
+      limit:   z.number().int().min(1).max(100).optional().default(20),
+    },
+    async ({ itemKey, limit }) => {
+      try {
+        const result = await listChanges({ itemKey, limit });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── undo ─────────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_undo",
+    "Reverse a change this app made to a Zotero library. Fields, tags and collections are put back as they were; an item this app added is moved to Zotero's trash " +
+    "(never deleted: it can be restored from the trash in Zotero). With no changeId, reverses the most recent change that is still in effect; call it again to go one further back. " +
+    "Only what the change itself did is reversed, and only where the item is still as the change left it: anything edited since is left alone and reported in `not_undone`. " +
+    "The undo is recorded as a change too, so it can itself be undone, which puts the change back: give the undo's changeId. " +
+    "Covers only changes made through this app on this computer (see zotero_list_changes), not changes made in Zotero itself. " +
+    "Set preview to true to see what would be reversed without changing anything.",
+    {
+      changeId: z.string().optional().describe("The change to reverse, from a tool's answer or zotero_list_changes. Default: the most recent change still in effect"),
+      preview:  z.boolean().optional().default(false).describe("Report what would be reversed, without changing anything"),
+    },
+    async ({ changeId, preview }) => {
+      try {
+        const result = await undoChange({ changeId, preview });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
