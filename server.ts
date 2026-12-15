@@ -22,6 +22,28 @@ const DIST_DIR = import.meta.dirname.endsWith("dist")
 const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.dirname) : import.meta.dirname;
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
+export const APP_NAME    = "Zotero Library";
+export const APP_VERSION = "1.11.0";
+
+/**
+ * What holds for every tool, said once. A host gives this to the model when the
+ * server connects, so it is not repeated in each tool's description.
+ */
+export const INSTRUCTIONS = [
+  "Zotero is the user's reference manager: papers, books and other sources, with notes, attachments, collections and tags. " +
+    "This server reaches it through the Zotero Web API, so it works whether or not the Zotero program is running, and it sees what has been synced to zotero.org.",
+  "Libraries: a tool that takes `library` works on the default library (the user's personal library, \"user\", unless the settings say otherwise) or on the group whose ID is given. " +
+    "zotero_status lists the libraries the API key can reach, the value to pass for each, and whether each can be changed.",
+  "Finding things: users often organise topics and projects with collections and tags. When exploring a topic, or when a search returns little, " +
+    "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys.",
+  "Changing things: tools whose titles begin with Add, Update, Move, Remove or Undo change the library; the others only read. " +
+    "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
+    "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.",
+  "Undo: every change is recorded and answers with a changeId. zotero_undo reverses the latest change, or the one named; undoing an addition moves the item to Zotero's trash. " +
+    "It covers changes made through this server, not changes made in Zotero itself.",
+  "Formatting: use zotero_cite for references and bibliographies and zotero_export for RIS or BibTeX. Do not write them yourself.",
+  "When a tool fails: if the answer says Zotero asked the app to wait, tell the user how long and do not try again sooner. For anything else, call zotero_status, which checks the key, the libraries and the change log.",
+].join("\n\n");
 
 /** Every request to Zotero goes through this, so the app keeps to the pace Zotero asks of its clients (rate-limit.ts) */
 export const zoteroPacer = createPacer();
@@ -233,6 +255,154 @@ export function noteText(html: string, max = 4000): string {
 export function noteSnippet(html: string): string {
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return text.length > 80 ? text.slice(0, 77) + "..." : text || "(empty note)";
+}
+
+// ── Status ────────────────────────────────────────────────────────────────────
+
+/** A request to Zotero that is not about one library, such as what the API key may do. */
+async function zoteroGet(endpoint: string): Promise<unknown> {
+  const res = await zoteroPacer.fetch(`${ZOTERO_API}${endpoint}`, {
+    headers: { "Zotero-API-Key": requireEnv("ZOTERO_API_KEY"), "Zotero-API-Version": "3" },
+  });
+  if (!res.ok) throw new Error(`Zotero API ${res.status} ${res.statusText}: ${(await res.text().catch(() => "")).slice(0, 300)}`);
+  return res.json();
+}
+
+export interface StatusLibrary {
+  /** What to pass as a tool's `library` argument */
+  library: string;
+  type: "user" | "group";
+  name: string;
+  /** Named in the server's settings, so it appears in the view */
+  configured: boolean;
+  /** The library a tool works on when given none */
+  default: boolean;
+  read: boolean;
+  /** Whether this app can change it: the key's permission and, for a group, the group's own rule */
+  write: boolean;
+}
+
+export interface StatusResult {
+  ok: boolean;
+  message: string;
+  app: { name: string; version: string };
+  /** The Zotero account the API key belongs to. Absent when Zotero could not be asked. */
+  account?: { userID: string; username: string };
+  /** What the key may do in the personal library */
+  permissions?: { read: boolean; write: boolean; notes: boolean; files: boolean };
+  libraries: StatusLibrary[];
+  /** Whether changes are recorded so zotero_undo can reverse them, where, and how many are recorded */
+  undo: { recording: boolean; file?: string; changes?: number };
+  /** What is wrong and what to do about it. Empty when all is well. */
+  problems: string[];
+}
+
+interface KeyInfo {
+  userID?: number;
+  username?: string;
+  access?: {
+    user?: { library?: boolean; write?: boolean; notes?: boolean; files?: boolean };
+    groups?: Record<string, { library?: boolean; write?: boolean }>;
+  };
+}
+
+interface GroupInfo {
+  id: number;
+  data?: { name?: string; owner?: number; libraryEditing?: string };
+  meta?: { isAdmin?: boolean };
+}
+
+/**
+ * Whether Zotero can be reached, whose key this is, which libraries it reaches
+ * and what it may do in each, and whether undo is recording. It only reads, and
+ * it reports what is wrong instead of failing, so it can be called when another
+ * tool has failed. The key itself is never part of the answer.
+ */
+export async function getStatus(): Promise<StatusResult> {
+  const problems: string[] = [];
+  const app = { name: APP_NAME, version: APP_VERSION };
+  const configuredGroups = new Set(listConfiguredLibraries().filter(l => l.type === "group").map(l => l.id));
+  const defaultId = defaultLibraryId();
+  const envUser = (process.env.ZOTERO_USER_ID ?? "").trim();
+
+  const undo: StatusResult["undo"] = { recording: false };
+  const file = changeLogFile();
+  if (file) {
+    undo.recording = true;
+    undo.file = file;
+    try {
+      undo.changes = (await readChanges(file)).changes.length;
+    } catch (e) {
+      problems.push(`The change log at ${file} cannot be read (${errMsg(e)}), so zotero_undo will not work until it can.`);
+    }
+  }
+
+  let key: KeyInfo | undefined;
+  if (!process.env.ZOTERO_API_KEY) {
+    problems.push("ZOTERO_API_KEY is not set. Make a key at zotero.org/settings/keys and put it in the server's settings.");
+  } else {
+    try {
+      key = await zoteroGet("/keys/current") as KeyInfo;
+    } catch (e) {
+      const text = errMsg(e);
+      problems.push(/Zotero API 403/.test(text) ? "Zotero does not accept the API key: it may have been deleted or mistyped. Make a new one at zotero.org/settings/keys and put it in ZOTERO_API_KEY."
+        : /^Zotero (asked|refused)/.test(text) ? text
+        : `Zotero could not be reached: ${text}`);
+    }
+  }
+  if (!key) {
+    // Without the key's details only the settings can be reported
+    const libraries: StatusLibrary[] = listConfiguredLibraries().map(l => ({
+      library: l.type === "user" ? "user" : l.id, type: l.type, name: l.label, configured: true, default: (l.type === "user" ? "user" : l.id) === defaultId, read: false, write: false,
+    }));
+    return { ok: false, app, libraries, undo, problems, message: `Zotero could not be checked. ${problems.join(" ")}` };
+  }
+
+  const userID = String(key.userID ?? "");
+  const mine = key.access?.user ?? {};
+  const permissions = { read: mine.library === true, write: mine.write === true, notes: mine.notes === true, files: mine.files === true };
+  if (!envUser) problems.push(`ZOTERO_USER_ID is not set, so the personal library cannot be used. This key belongs to user ${userID}: put that number in ZOTERO_USER_ID.`);
+  else if (envUser !== userID) problems.push(`ZOTERO_USER_ID is ${envUser}, but this key belongs to user ${userID}. Requests for the personal library will be refused until they match.`);
+  if (!permissions.read) problems.push("The key may not read the personal library. Allow library access for it at zotero.org/settings/keys.");
+
+  const libraries: StatusLibrary[] = [{
+    library: "user", type: "user", name: "My Library", configured: envUser !== "", default: defaultId === "user", read: permissions.read, write: permissions.read && permissions.write,
+  }];
+  const groupAccess = key.access?.groups ?? {};
+  let groups: GroupInfo[] = [];
+  try {
+    groups = await zoteroGet(`/users/${userID}/groups?limit=100`) as GroupInfo[];
+  } catch (e) {
+    problems.push(`The list of group libraries could not be read: ${errMsg(e)}`);
+  }
+  for (const g of groups) {
+    const id = String(g.id);
+    const allowed = groupAccess[id] ?? groupAccess.all ?? {};
+    const name = g.data?.name?.trim() || `Group ${id}`;
+    if (g.data?.name?.trim()) groupNames.set(id, name);
+    // A group may let only its admins change its library, whatever the key allows
+    const mayEdit = g.data?.libraryEditing !== "admins" || g.meta?.isAdmin === true || String(g.data?.owner ?? "") === userID;
+    libraries.push({ library: id, type: "group", name, configured: configuredGroups.has(id), default: defaultId === id, read: allowed.library === true, write: allowed.library === true && allowed.write === true && mayEdit });
+  }
+  for (const id of configuredGroups) {
+    if (libraries.some(l => l.library === id)) continue;
+    libraries.push({ library: id, type: "group", name: `Group ${id}`, configured: true, default: defaultId === id, read: false, write: false });
+    problems.push(`Group ${id} is named in ZOTERO_GROUP_IDS, but this account is not a member of it, or the key may not see it.`);
+  }
+  const unreadable = libraries.filter(l => l.configured && l.type === "group" && !l.read && !problems.some(p => p.includes(`Group ${l.library} `)));
+  for (const l of unreadable) problems.push(`The key may not read the group “${l.name}” (${l.library}), which is named in ZOTERO_GROUP_IDS. Allow it at zotero.org/settings/keys.`);
+  if (!libraries.some(l => l.default)) problems.push(`The default library (ZOTERO_DEFAULT_LIBRARY=${defaultId}) is not one this key can reach.`);
+
+  const readable = libraries.filter(l => l.read);
+  const writable = libraries.filter(l => l.write);
+  const count = (n: number): string => (n === 1 ? "1 library" : `${n} libraries`);
+  const said = [
+    `Zotero is reachable as ${key.username || `user ${userID}`}.`,
+    `The key can read ${count(readable.length)} and change ${writable.length === readable.length ? (readable.length === 1 ? "it" : "all of them") : count(writable.length)}.`,
+    undo.recording ? `Changes are recorded for undo${undo.changes !== undefined ? ` (${undo.changes} so far)` : ""}.` : "Undo is off (ZOTERO_CHANGE_LOG=off): changes are made without a record.",
+    ...problems,
+  ];
+  return { ok: problems.length === 0, message: said.join(" "), app, account: { userID, username: key.username ?? "" }, permissions, libraries, undo, problems };
 }
 
 // ── The change log ────────────────────────────────────────────────────────────
@@ -1067,7 +1237,7 @@ export async function addTags(libInput: LibraryInput | undefined, itemKey: strin
 // ── Tool input schemas (shared between tool + REST) ───────────────────────────
 
 const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
-  .describe('Target library: "user" for personal library or a numeric group ID. Defaults to ZOTERO_DEFAULT_LIBRARY.');
+  .describe('"user" for the personal library, or a group\'s ID. Default: the default library (zotero_status lists them)');
 
 // ── Registering a tool ────────────────────────────────────────────────────────
 
@@ -1076,15 +1246,25 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 // an addition moves the item to Zotero's trash.
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
-  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags", "zotero_list_changes",
+  "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags", "zotero_list_changes", "zotero_status",
 ]);
 
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo"]);
 
-/** Registers a tool from its fields, and tells the host whether it reads or writes. */
+/** How a title begins: one of these for a tool that only reads, */
+export const READING_VERBS = ["Check", "Export", "Format", "Get", "List", "Read", "Search", "View"];
+/** and one of these for a tool that changes the library. */
+export const WRITING_VERBS = ["Add", "Move", "Remove", "Undo", "Update"];
+
+/**
+ * Registers a tool from its fields, and tells the host whether it reads or writes.
+ * The title is what a person sees when asked to approve the call, so it starts with
+ * a verb that says which: see READING_VERBS and WRITING_VERBS.
+ */
 function addTool<Shape extends z.ZodRawShape>(
   server: McpServer,
   name: string,
+  title: string,
   description: string,
   shape: Shape,
   handler: (args: z.infer<z.ZodObject<Shape>>) => Promise<CallToolResult>,
@@ -1093,6 +1273,7 @@ function addTool<Shape extends z.ZodRawShape>(
   server.registerTool(
     name,
     {
+      title,
       description,
       inputSchema: z.object(shape),
       // Every tool talks to zotero.org; a tool that alters what is already there says so
@@ -1105,7 +1286,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.10.0" });
+  const server = new McpServer({ name: APP_NAME, version: APP_VERSION }, { instructions: INSTRUCTIONS });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -1128,6 +1309,7 @@ export function createServer(): McpServer {
         ...listConfiguredLibraries().map(l => `  • ${l.label} (${l.type} ${l.id})`),
         "",
         "Core MCP tools available to call directly:",
+        "  zotero_status            — the libraries the key can reach, what it may do in each, and whether undo is on",
         "  zotero_list_collections  — browse the folder tree",
         "  zotero_search            — search items; filter by collection, item type and tags; sort",
         "  zotero_list_tags         — the tags in use, most used first",
@@ -1148,10 +1330,29 @@ export function createServer(): McpServer {
     }),
   );
 
+  // ── status ───────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_status",
+    "Check Zotero status",
+    "Check that Zotero can be reached, and get this app's version, the account the API key belongs to, the libraries it can reach " +
+    "(with the value to pass as `library`, and whether each can be read and changed), and whether changes are being recorded for undo. " +
+    "Anything wrong is listed in `problems` with what to do about it. Call it when another tool fails, or before changing a group library.",
+    {},
+    async () => {
+      try {
+        return { content: [{ type: "text" as const, text: JSON.stringify(await getStatus()) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
   // ── list_collections ─────────────────────────────────────────────────────────
   addTool(
     server,
     "zotero_list_collections",
+    "List Zotero collections",
     "List all collections in a Zotero library as a flat array with parent keys. Build the tree client-side.",
     { library: LibrarySchema },
     async ({ library }) => {
@@ -1175,6 +1376,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_search",
+    "Search Zotero",
     "Search Zotero items. Returns simplified metadata (title, creators, year, abstract, tags, DOI). " +
     "Scope to a single collection by passing collectionKey. Excludes attachments by default. " +
     "Can be narrowed by item type and by tags, and put in order by date, title, creator and more.",
@@ -1204,6 +1406,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_list_tags",
+    "List Zotero tags",
     "List the tags used in a Zotero library or collection, the most used first, with how many items carry each. " +
     "Use it to find the exact name of a tag before filtering zotero_search by it. " +
     "numItems counts items in the library or collection; withTags narrows which tags are listed but does not change the counts.",
@@ -1229,6 +1432,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_get_item",
+    "Get a Zotero item",
     "Fetch one Zotero item and optionally its children (notes + attachments). Useful for reading notes and the full abstract.",
     {
       itemKey:      z.string().describe("8-character Zotero item key (e.g. ABCD1234)"),
@@ -1262,6 +1466,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_get_fulltext",
+    "Read the text of a Zotero file",
     "Get the extracted full text of a Zotero attachment (PDF). Returns empty string if the attachment isn't indexed.",
     {
       itemKey: z.string().describe("Attachment item key"),
@@ -1281,6 +1486,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_create_item",
+    "Add an item to Zotero",
     "Add a new item to the Zotero library. Provide itemType plus the fields dictionary — use zotero_get_template first if unsure which fields apply.",
     {
       itemType:       z.string().describe("Zotero item type, e.g. 'journalArticle', 'book', 'webpage', 'thesis', 'report', 'bookSection'"),
@@ -1345,6 +1551,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_add_by_identifier",
+    "Add an item to Zotero by DOI, ISBN or PubMed ID",
     "Add an item to the Zotero library from its DOI, ISBN or PubMed ID, with its details filled in automatically " +
     "(title, authors, journal or publisher, date, volume, pages, abstract where available). " +
     "Details come from the DOI system (Crossref, DataCite), PubMed and Open Library. " +
@@ -1375,6 +1582,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_add_note",
+    "Add a note to a Zotero item",
     "Attach a child note (HTML body) to an existing Zotero item.",
     {
       parentItemKey: z.string().describe("Key of the item the note should be attached to"),
@@ -1412,6 +1620,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_add_tags",
+    "Add tags to a Zotero item",
     "Add tags to an existing Zotero item (merges with existing tags — no duplicates).",
     {
       itemKey: z.string(),
@@ -1432,6 +1641,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_remove_tags",
+    "Remove tags from a Zotero item",
     "Take tags off an existing Zotero item. Tags the item does not have are ignored. The item itself is not deleted.",
     {
       itemKey: z.string(),
@@ -1452,6 +1662,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_update_item",
+    "Update a Zotero item",
     "Change fields of an existing Zotero item: title, date, abstractNote, publicationTitle, volume, pages, DOI, url, extra and so on, and its creators. " +
     "This overwrites the present values, so say what will change and get the user's go-ahead first, unless they asked for exactly this change. " +
     "Only the fields given are touched. The answer lists each field's value before and after (`changed`), and a `changeId` that zotero_undo takes to put them back. " +
@@ -1484,6 +1695,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_move_items",
+    "Move Zotero items between collections",
     "Add items to collections and take them out of collections (up to 50 items at once). To move an item, give both addTo and removeFrom. " +
     "Taking an item out of a collection does not delete it: it stays in the library and in its other collections. " +
     "Say what will change and get the user's go-ahead before taking items out of a collection, unless they asked for exactly this.",
@@ -1507,6 +1719,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_list_changes",
+    "List this app's changes to Zotero",
     "List the changes this app has made to Zotero libraries, the newest first: what each did, to which items, with values before and after, " +
     "whether it is still in effect, and the changeId that zotero_undo takes. " +
     "Only changes made through this app on this computer are recorded: changes made in Zotero itself, or by this app running somewhere else, are not. " +
@@ -1529,6 +1742,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_undo",
+    "Undo a change to Zotero",
     "Reverse a change this app made to a Zotero library. Fields, tags and collections are put back as they were; an item this app added is moved to Zotero's trash " +
     "(never deleted: it can be restored from the trash in Zotero). With no changeId, reverses the most recent change that is still in effect; call it again to go one further back. " +
     "Only what the change itself did is reversed, and only where the item is still as the change left it: anything edited since is left alone and reported in `not_undone`. " +
@@ -1553,6 +1767,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_get_template",
+    "Get the fields of a Zotero item type",
     "Get the blank field template for a Zotero item type — shows every valid field name so create_item can be called correctly.",
     { itemType: z.string().describe("e.g. 'journalArticle', 'book', 'thesis'") },
     async ({ itemType }) => {
@@ -1569,6 +1784,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_cite",
+    "Format Zotero citations",
     "Formatted citations and a bibliography, made by Zotero in any citation style. Give itemKeys (up to 50) for chosen items, " +
       "or collectionKey for every item in a collection (up to 150). Returns the bibliography in the style's own order as plain text " +
       "(`bibliography`, one reference per line) and, for chosen items, each one's in-text citation and reference. " +
@@ -1595,6 +1811,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_export",
+    "Export from Zotero",
     "Export items in a file format other reference managers and LaTeX read: " + EXPORT_FORMATS.map(f => `${f.id} (${f.name})`).join(", ") + ". " +
       "Give itemKeys (up to 50) for chosen items, or collectionKey for every item in a collection (up to 500). " +
       "Returns the file's text in `content` with a suggested `filename`. Zotero does the converting: do not write RIS or BibTeX yourself.",
@@ -1619,6 +1836,7 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_list_libraries",
+    "List Zotero libraries",
     "List the libraries this server has been configured to access (personal + groups).",
     {},
     async () => {

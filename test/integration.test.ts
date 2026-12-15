@@ -21,13 +21,13 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its nineteen tools, says which only read, and registers the view", async () => {
+test("the server lists its twenty tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item",
       "zotero_get_template", "zotero_list_changes", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items",
-      "zotero_remove_tags", "zotero_search", "zotero_undo", "zotero_update_item", "zotero_view",
+      "zotero_remove_tags", "zotero_search", "zotero_status", "zotero_undo", "zotero_update_item", "zotero_view",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
     assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_item"]);
