@@ -13,6 +13,7 @@ import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, 
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
 import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
+import { createPacer, inBatches } from "./rate-limit.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -21,6 +22,9 @@ const DIST_DIR = import.meta.dirname.endsWith("dist")
 const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.dirname) : import.meta.dirname;
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
+
+/** Every request to Zotero goes through this, so the app keeps to the pace Zotero asks of its clients (rate-limit.ts) */
+export const zoteroPacer = createPacer();
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -165,7 +169,7 @@ async function zoteroFetch(
     ...(opts.extraHeaders ?? {}),
   };
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(url, {
+  const res = await zoteroPacer.fetch(url, {
     method:  opts.method ?? "GET",
     headers,
     body:    opts.body === undefined ? undefined : JSON.stringify(opts.body),
@@ -350,8 +354,6 @@ export interface UndoResult extends Recorded {
   not_undone: { itemKey: string; what: string; reason: string }[];
 }
 
-const inFifties = <T>(list: T[]): T[][] => Array.from({ length: Math.ceil(list.length / 50) }, (_, i) => list.slice(i * 50, i * 50 + 50));
-
 /** An undo's own line in the record: undoing an undo puts the change back. */
 const undoSummary = (summary: string): string =>
   summary.startsWith("Undid: ") ? `Redid: ${summary.slice(7)}` : summary.startsWith("Redid: ") ? `Undid: ${summary.slice(7)}` : `Undid: ${summary}`;
@@ -386,7 +388,7 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
   // The items as they are now, the trash included: an item this app added may have been moved there since
   const keys = [...new Set(target.steps.map(s => s.itemKey))];
   const items = new Map<string, ZoteroItemRaw>();
-  for (const chunk of inFifties(keys)) {
+  for (const chunk of inBatches(keys)) {
     const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: chunk.join(","), includeTrashed: 1, limit: 50 } });
     for (const raw of body as ZoteroItemRaw[]) items.set(raw.key, raw);
   }
@@ -395,7 +397,7 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
   let collections: Set<string> | null = null;
   if (putBackIn.length > 0) {
     collections = new Set();
-    for (const chunk of inFifties(putBackIn)) {
+    for (const chunk of inBatches(putBackIn)) {
       const { body } = await zoteroFetch(lib, "/collections", { query: { collectionKey: chunk.join(","), limit: 100 } });
       for (const c of body as ZoteroCollection[]) collections.add(c.key);
     }
@@ -436,7 +438,7 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
 
   if (writes.length > 0) {
     await requireChangeLog();
-    for (const chunk of inFifties(writes)) {
+    for (const chunk of inBatches(writes)) {
       // Each item carries the version it was just read at, so an edit made at the same moment is refused, not overwritten
       const { body: answer } = await zoteroFetch(lib, "/items", { method: "POST", body: chunk });
       const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
@@ -620,7 +622,7 @@ export async function createItems(
 
 export async function getItemTemplate(itemType: string): Promise<Record<string, unknown>> {
   const url = `${ZOTERO_API}/items/new?itemType=${encodeURIComponent(itemType)}`;
-  const res = await fetch(url, { headers: { "Zotero-API-Version": "3" } });
+  const res = await zoteroPacer.fetch(url, { headers: { "Zotero-API-Version": "3" } });
   if (!res.ok) throw new Error(`Template fetch failed: ${res.status}`);
   return await res.json() as Record<string, unknown>;
 }
@@ -1103,7 +1105,7 @@ function addTool<Shape extends z.ZodRawShape>(
 // ── Server factory ────────────────────────────────────────────────────────────
 
 export function createServer(): McpServer {
-  const server = new McpServer({ name: "Zotero Library", version: "1.9.0" });
+  const server = new McpServer({ name: "Zotero Library", version: "1.10.0" });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
