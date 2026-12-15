@@ -17,6 +17,11 @@ updates:
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
     groups:
+      # Vite and its plugins move together: a new Vite major usually needs new
+      # plugin majors, and neither installs without the other. This group comes
+      # first, so Vite's minor and patch updates arrive here too.
+      vite:
+        patterns: ["vite", "@vitejs/*", "vite-plugin-*"]
       minor-and-patch:
         update-types: ["minor", "patch"]
   - package-ecosystem: "github-actions"
