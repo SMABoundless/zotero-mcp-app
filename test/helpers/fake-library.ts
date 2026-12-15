@@ -34,7 +34,7 @@ export interface FakeLibrary {
 
 export function fakeLibrary(
   start: Array<{ key: string; version?: number; data: Record<string, unknown> }>,
-  opts: { prefix?: string; collections?: StartCollection[]; template?: Record<string, unknown> } = {},
+  opts: { prefix?: string; collections?: StartCollection[]; template?: Record<string, unknown>; tagColors?: { name: string; color: string }[] } = {},
 ): FakeLibrary {
   const prefix = opts.prefix ?? "/users/111";
   const items = new Map<string, FakeItem>(start.map(i => [i.key, { key: i.key, version: i.version ?? 1, data: { key: i.key, ...i.data } }]));
@@ -71,6 +71,14 @@ export function fakeLibrary(
   const one = (call: Call): FakeItem | undefined => items.get(call.url.pathname.slice(`${prefix}/items/`.length));
   const isItem = (call: Call): boolean => new RegExp(`^${prefix}/items/[A-Z0-9]{8}$`).test(call.url.pathname);
 
+  const tagged = (c: Call): FakeItem[] => {
+    // A minus in front means "without this tag" unless a backslash comes before it
+    const asked = (c.url.searchParams.get("tag") ?? "").replace(/^\\-/, "-").toLowerCase();
+    const withTrash = c.url.searchParams.get("includeTrashed") === "1";
+    return [...items.values()]
+      .filter(i => (withTrash || !i.data.deleted) && ((i.data.tags as { tag: string }[] | undefined) ?? []).some(t => t.tag.toLowerCase() === asked))
+      .sort((a, b) => String(a.data.dateAdded ?? "").localeCompare(String(b.data.dateAdded ?? "")) || a.key.localeCompare(b.key));
+  };
   const topItems = (c: Call): FakeItem[] => {
     const since = Number(c.url.searchParams.get("since") ?? -1);
     const withTrash = c.url.searchParams.get("includeTrashed") === "1";
@@ -114,6 +122,18 @@ export function fakeLibrary(
           .sort((a, b) => b.version - a.version).map(shown);
       },
     },
+    {
+      // Items of every kind that carry a tag. As in Zotero, capitals are ignored, so the list can hold more than the name asked for.
+      match: c => c.method === "GET" && c.url.pathname === `${prefix}/items` && c.url.searchParams.has("tag"),
+      headers: (c: Call) => ({ "Total-Results": String(tagged(c).length), "Last-Modified-Version": String(libraryVersion) }),
+      reply: (c: Call) => {
+        const from = Number(c.url.searchParams.get("start") ?? 0);
+        return tagged(c).slice(from, from + Number(c.url.searchParams.get("limit") ?? 25)).map(shown);
+      },
+    },
+    // The colours given to tags: a setting of the library, absent until a tag has one
+    { match: c => c.method === "GET" && c.url.pathname === `${prefix}/settings/tagColors` && !opts.tagColors, reply: "Setting not found", status: 404 },
+    { match: c => c.method === "GET" && c.url.pathname === `${prefix}/settings/tagColors`, reply: () => ({ value: opts.tagColors, version: 1 }) },
     {
       match: c => c.method === "GET" && c.url.pathname === `${prefix}/items`,
       reply: (c: Call) => {
