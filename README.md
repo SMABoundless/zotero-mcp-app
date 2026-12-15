@@ -25,7 +25,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_get_template` — get the blank schema for an item type
 
 **View**
-- `zotero_open` — opens a view inside the chat with the collection tree, search, item detail and an add-item form
+- `zotero_view` — opens a view inside the chat with the collection tree, search, item detail and an add-item form
 
 The view:
 

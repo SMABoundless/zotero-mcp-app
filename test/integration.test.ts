@@ -25,8 +25,8 @@ test("the server lists its seventeen tools, says which only read, and registers 
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item",
-      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items", "zotero_open",
-      "zotero_remove_tags", "zotero_search", "zotero_update_item",
+      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items",
+      "zotero_remove_tags", "zotero_search", "zotero_update_item", "zotero_view",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
     assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_update_item"]);
@@ -34,10 +34,10 @@ test("the server lists its seventeen tools, says which only read, and registers 
     const changing = tools.filter(t => t.annotations?.destructiveHint).map(t => t.name).sort();
     assert.deepEqual(changing, ["zotero_move_items", "zotero_remove_tags", "zotero_update_item"]);
 
-    const open = tools.find(t => t.name === "zotero_open")!;
-    const view = (open._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri;
+    const viewTool = tools.find(t => t.name === "zotero_view")!;
+    const view = (viewTool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri;
     const { resources } = await client.listResources();
-    assert.ok(view && resources.some(r => r.uri === view), "zotero_open points at a registered view");
+    assert.ok(view && resources.some(r => r.uri === view), "zotero_view points at a registered view");
 
     const search = tools.find(t => t.name === "zotero_search")!;
     const fields = Object.keys((search.inputSchema as { properties?: object }).properties ?? {});
