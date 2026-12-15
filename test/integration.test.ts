@@ -2,6 +2,7 @@
 // replaced by canned replies. They check what a host would see.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { startHarness, jsonOf, on, type Call, type Route } from "./helpers/harness.js";
 
 async function withServer(
@@ -20,19 +21,19 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its seventeen tools, says which only read, and registers the view", async () => {
+test("the server lists its nineteen tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item",
-      "zotero_get_template", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items",
-      "zotero_remove_tags", "zotero_search", "zotero_update_item", "zotero_view",
+      "zotero_get_template", "zotero_list_changes", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items",
+      "zotero_remove_tags", "zotero_search", "zotero_undo", "zotero_update_item", "zotero_view",
     ]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort();
-    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_update_item"]);
+    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_item"]);
     // The tools that alter what is already in the library say so; the rest only read or add
     const changing = tools.filter(t => t.annotations?.destructiveHint).map(t => t.name).sort();
-    assert.deepEqual(changing, ["zotero_move_items", "zotero_remove_tags", "zotero_update_item"]);
+    assert.deepEqual(changing, ["zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_item"]);
 
     const viewTool = tools.find(t => t.name === "zotero_view")!;
     const view = (viewTool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri;
@@ -108,7 +109,9 @@ test("adding tags keeps the existing ones and guards against a concurrent edit",
   ];
   await withServer(routes, async ({ client, calls }) => {
     const result = await client.callTool({ name: "zotero_add_tags", arguments: { itemKey: "ITEM0001", tags: ["to read", "methods"] } });
-    assert.deepEqual(jsonOf(result), { ok: true, added: ["to read"], allTags: ["methods", "to read"] });
+    const { changeId, ...said } = jsonOf<{ changeId: string }>(result);
+    assert.deepEqual(said, { ok: true, added: ["to read"], allTags: ["methods", "to read"] });
+    assert.match(changeId, /^c[0-9a-z]+$/, "the answer carries the id that undoes it");
     const patch = calls.find(c => c.method === "PATCH")!;
     assert.equal(patch.headers.get("If-Unmodified-Since-Version"), "42");
     assert.deepEqual(patch.body, { tags: [{ tag: "methods" }, { tag: "to read" }] });
@@ -167,11 +170,14 @@ const lookupRoutes = (library: unknown[]): Route[] => [
 ];
 
 test("adding by DOI looks the work up, checks it is not already there, and saves it with its details", async () => {
-  await withServer(lookupRoutes([]), async ({ client, calls }) => {
+  await withServer(lookupRoutes([]), async ({ client, calls, changeLog }) => {
     const result = await client.callTool({ name: "zotero_add_by_identifier", arguments: { identifier: "https://doi.org/10.1038/nature12373", collections: ["COLL0001"], tags: ["new"] } });
     assert.ok(!result.isError);
-    const data = jsonOf<{ status: string; source: string; item: { key: string; title: string; year: string }; left_out: string[] }>(result);
+    const data = jsonOf<{ status: string; source: string; item: { key: string; title: string; year: string }; left_out: string[]; changeId: string }>(result);
     assert.deepEqual([data.status, data.source, data.item.key, data.item.year], ["created", "Crossref", "NEW00009", "2013"]);
+    const recorded = JSON.parse(fs.readFileSync(changeLog, "utf-8").trim()) as { id: string; tool: string; summary: string; steps: unknown[] };
+    assert.deepEqual([recorded.id, recorded.tool, recorded.summary], [data.changeId, "zotero_add_by_identifier", "Added “Nanometre-scale thermometry in a living cell” from Crossref"]);
+    assert.deepEqual(recorded.steps, [{ kind: "created", itemKey: "NEW00009", title: "Nanometre-scale thermometry in a living cell" }], "so undo can move it to the trash");
     assert.deepEqual(data.left_out, ["publisher"], "a journal article has no publisher field");
     const lookedUp = calls.find(c => c.url.hostname === "doi.org")!;
     assert.equal(lookedUp.headers.get("Accept"), "application/vnd.citationstyles.csl+json");
@@ -553,8 +559,9 @@ test("tags are taken off an item, leaving the others", async () => {
     { match: on("PATCH", "/users/111/items/ITEM0001"), reply: "", status: 204 },
   ];
   await withServer(routes, async ({ client, calls }) => {
-    const data = jsonOf<{ removed: string[]; allTags: string[] }>(await client.callTool({ name: "zotero_remove_tags", arguments: { itemKey: "ITEM0001", tags: ["drop", "never had"] } }));
+    const { changeId, ...data } = jsonOf<{ removed: string[]; allTags: string[]; changeId: string }>(await client.callTool({ name: "zotero_remove_tags", arguments: { itemKey: "ITEM0001", tags: ["drop", "never had"] } }));
     assert.deepEqual(data, { ok: true, removed: ["drop"], allTags: ["keep"] } as unknown as typeof data);
+    assert.ok(changeId);
     const patch = calls.find(c => c.method === "PATCH")!;
     assert.deepEqual(patch.body, { tags: [{ tag: "keep" }] });
     assert.equal(patch.headers.get("If-Unmodified-Since-Version"), "7");

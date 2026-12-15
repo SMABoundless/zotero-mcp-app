@@ -10,5 +10,5 @@
     "esModuleInterop": true,
     "skipLibCheck": true
   },
-  "include": ["server.ts", "main.ts", "auth.ts", "lookup.ts", "cite.ts", "edit.ts", "export.ts", "full-text.ts"]
+  "include": ["server.ts", "main.ts", "auth.ts", "lookup.ts", "cite.ts", "edit.ts", "changes.ts", "export.ts", "full-text.ts"]
 }

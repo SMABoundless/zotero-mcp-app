@@ -5,6 +5,9 @@
 // tool lookup, input checking, the handler and the result. Nothing here
 // touches the network or a real library.
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createServer } from "../../server.js";
 
 export interface Call {
@@ -29,10 +32,12 @@ export interface Harness {
   calls: Call[];
   /** Requests no route matched. A test should end with none. */
   unmatched: Call[];
+  /** The file this server records its changes in: a scratch file, never the app's own */
+  changeLog: string;
   close: () => Promise<void>;
 }
 
-const SETTINGS = ["ZOTERO_API_KEY", "ZOTERO_USER_ID", "ZOTERO_GROUP_IDS", "ZOTERO_DEFAULT_LIBRARY"] as const;
+const SETTINGS = ["ZOTERO_API_KEY", "ZOTERO_USER_ID", "ZOTERO_GROUP_IDS", "ZOTERO_DEFAULT_LIBRARY", "ZOTERO_CHANGE_LOG"] as const;
 
 /** Starts a server and client with made-up settings, and `fetch` answering from `routes` (first match wins). */
 export async function startHarness(routes: Route[], env: Partial<Record<(typeof SETTINGS)[number], string>> = {}): Promise<Harness> {
@@ -40,7 +45,10 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
   const unmatched: Call[] = [];
   const realFetch = globalThis.fetch;
   const saved = Object.fromEntries(SETTINGS.map(k => [k, process.env[k]]));
-  const settings = { ZOTERO_API_KEY: "test-key-not-real", ZOTERO_USER_ID: "111", ...env };
+  // Each server gets its own empty change log, so a test never writes to the app's real one
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zotero-changes-"));
+  const changeLog = path.join(scratch, "changes.jsonl");
+  const settings = { ZOTERO_API_KEY: "test-key-not-real", ZOTERO_USER_ID: "111", ZOTERO_CHANGE_LOG: changeLog, ...env };
   for (const k of SETTINGS) {
     if (settings[k] === undefined) delete process.env[k];
     else process.env[k] = settings[k];
@@ -75,10 +83,12 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
     client,
     calls,
     unmatched,
+    changeLog,
     close: async () => {
       await client.close();
       await server.close();
       globalThis.fetch = realFetch;
+      fs.rmSync(scratch, { recursive: true, force: true });
       for (const k of SETTINGS) {
         if (saved[k] === undefined) delete process.env[k];
         else process.env[k] = saved[k];
