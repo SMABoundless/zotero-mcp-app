@@ -21,22 +21,22 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its twenty-six tools, says which only read, and registers the view", async () => {
+test("the server lists its twenty-eight tools, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_collection", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_export", "zotero_get_fulltext", "zotero_get_item", "zotero_get_notes",
       "zotero_get_template", "zotero_list_changes", "zotero_list_collections", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items", "zotero_open",
-      "zotero_remove_tags", "zotero_search", "zotero_search_fulltext", "zotero_select", "zotero_status", "zotero_undo", "zotero_update_collection", "zotero_update_item", "zotero_view",
+      "zotero_remove_tags", "zotero_restore_from_trash", "zotero_search", "zotero_search_fulltext", "zotero_select", "zotero_status", "zotero_trash", "zotero_undo", "zotero_update_collection", "zotero_update_item", "zotero_view",
     ]);
     // Two tools change nothing in the library but act on the user's screen, so they are not marked as only reading
     const shows = tools.filter(t => t.annotations?.readOnlyHint === false && t.annotations.idempotentHint).map(t => t.name).sort();
     assert.deepEqual(shows, ["zotero_open", "zotero_select"]);
     const writes = tools.filter(t => t.annotations?.readOnlyHint === false && !t.annotations.idempotentHint).map(t => t.name).sort();
-    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_collection", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_update_item"]);
+    assert.deepEqual(writes, ["zotero_add_by_identifier", "zotero_add_collection", "zotero_add_note", "zotero_add_tags", "zotero_create_item", "zotero_move_items", "zotero_remove_tags", "zotero_restore_from_trash", "zotero_trash", "zotero_undo", "zotero_update_collection", "zotero_update_item"]);
     // The tools that alter what is already in the library say so; the rest only read or add
     const changing = tools.filter(t => t.annotations?.destructiveHint).map(t => t.name).sort();
-    assert.deepEqual(changing, ["zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_update_item"]);
+    assert.deepEqual(changing, ["zotero_move_items", "zotero_remove_tags", "zotero_trash", "zotero_undo", "zotero_update_collection", "zotero_update_item"]);
 
     const viewTool = tools.find(t => t.name === "zotero_view")!;
     const view = (viewTool._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri;
@@ -45,7 +45,7 @@ test("the server lists its twenty-six tools, says which only read, and registers
 
     const search = tools.find(t => t.name === "zotero_search")!;
     const fields = Object.keys((search.inputSchema as { properties?: object }).properties ?? {});
-    assert.deepEqual(fields.sort(), ["collectionKey", "direction", "itemType", "library", "limit", "qmode", "query", "sort", "start", "tag"]);
+    assert.deepEqual(fields.sort(), ["collectionKey", "direction", "inTrash", "itemType", "library", "limit", "qmode", "query", "sort", "start", "tag"]);
   });
 });
 
