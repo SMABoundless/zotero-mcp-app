@@ -864,7 +864,7 @@ export async function listDuplicates(
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([scan.running, new Promise<void>((done) => { timer = setTimeout(done, waitMs); timer.unref?.(); })]);
+  await Promise.race([scan.running, new Promise<void>((done) => { timer = setTimeout(done, waitMs); })]);
   clearTimeout(timer);
   if (scan.error) {
     scans.delete(id);
