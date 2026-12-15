@@ -25,7 +25,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.13.0";
+export const APP_VERSION = "1.14.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -1106,6 +1106,75 @@ export async function getItemTemplate(itemType: string): Promise<Record<string, 
   return await res.json() as Record<string, unknown>;
 }
 
+// ── Item types and their fields ───────────────────────────────────────────────
+
+/** Zotero's own account of its item types: public, the same for every library, and asked for without the key. */
+async function schemaGet<T>(path: string): Promise<{ status: number; body: T | string }> {
+  const res = await zoteroPacer.fetch(`${ZOTERO_API}${path}`, { headers: { "Zotero-API-Version": "3" } });
+  const text = await res.text();
+  try { return { status: res.status, body: JSON.parse(text) as T }; } catch { return { status: res.status, body: text }; }
+}
+
+async function schemaList<T>(path: string): Promise<T[]> {
+  const { status, body } = await schemaGet<T[]>(path);
+  if (status !== 200 || !Array.isArray(body)) throw new Error(`Zotero API ${status}: ${String(typeof body === "string" ? body : JSON.stringify(body)).slice(0, 200)}`);
+  return body;
+}
+
+export interface ItemTypeName { itemType: string; /** The type as Zotero shows it, e.g. "Book Section" */ name: string }
+
+export interface ItemTypeResult {
+  ok: boolean;
+  message?: string;
+  /** With no type asked for, or a type Zotero does not have: every type an item can be */
+  itemTypes?: ItemTypeName[];
+  itemType?: string;
+  name?: string;
+  /** The fields this type takes, in Zotero's order, each with the name Zotero shows for it */
+  fields?: Array<{ field: string; name: string }>;
+  /** Who can be credited on this type; the first is the usual one */
+  creatorTypes?: Array<{ creatorType: string; name: string; primary?: true }>;
+  /** A blank item of this type, as zotero_create_item takes it */
+  template?: Record<string, unknown>;
+}
+
+/**
+ * What an item type is made of: its fields, the creator types it takes and a
+ * blank item. With no type, the list of types. Only reads, and nothing from
+ * the user's library.
+ */
+export async function describeItemType(asked?: string): Promise<ItemTypeResult> {
+  const wanted = asked?.trim() ?? "";
+  if (/^note$/i.test(wanted)) return { ok: false, message: "A note has no fields of its own: add one with zotero_add_note, and read them with zotero_get_notes." };
+  if (/^(attachment|annotation)$/i.test(wanted)) return { ok: false, message: `This app does not add ${wanted.toLowerCase()}s, so there is nothing to fill in for one.` };
+  // Notes are not listed: they have no fields, and are added with their own tool
+  const itemTypes = (await schemaList<{ itemType: string; localized: string }>("/itemTypes"))
+    .filter(t => t.itemType !== "note").map(t => ({ itemType: t.itemType, name: t.localized }));
+  if (!wanted) return { ok: true, itemTypes, message: "Give itemType for one type's fields and creator types. A note is not in this list: add one with zotero_add_note." };
+  // Zotero takes a type in any capitals, or by the name it shows; the answer gives it as Zotero writes it
+  const squeezed = wanted.toLowerCase().replace(/[\s_-]+/g, "");
+  const type = itemTypes.find(t => t.itemType.toLowerCase() === squeezed || t.name.toLowerCase().replace(/\s+/g, "") === squeezed);
+  if (!type) return { ok: false, itemTypes, message: `“${wanted}” is not a Zotero item type. The types are: ${itemTypes.map(t => t.itemType).join(", ")}.` };
+
+  const query = `itemType=${encodeURIComponent(type.itemType)}`;
+  const [fields, creatorTypes, template] = await Promise.all([
+    schemaList<{ field: string; localized: string }>(`/itemTypeFields?${query}`),
+    schemaList<{ creatorType: string; localized: string }>(`/itemTypeCreatorTypes?${query}`),
+    getItemTemplate(type.itemType),
+  ]);
+  // The usual creator type is the one on Zotero's blank item. Its list nearly always starts with the same one,
+  // but not for a radio broadcast or a video recording (list: creator; blank item: director), so the blank item decides.
+  const onBlank = (template.creators as Array<{ creatorType?: string }> | undefined)?.[0]?.creatorType;
+  const usual = creatorTypes.some(c => c.creatorType === onBlank) ? onBlank : creatorTypes[0]?.creatorType;
+  return {
+    ok: true, ...type,
+    fields: fields.map(f => ({ field: f.field, name: f.localized })),
+    creatorTypes: [...creatorTypes.filter(c => c.creatorType === usual), ...creatorTypes.filter(c => c.creatorType !== usual)]
+      .map(c => ({ creatorType: c.creatorType, name: c.localized, ...(c.creatorType === usual ? { primary: true as const } : {}) })),
+    template,
+  };
+}
+
 // ── Adding by identifier ──────────────────────────────────────────────────────
 
 // The fields each item type accepts, asked of Zotero once per type and kept
@@ -1863,7 +1932,7 @@ export function createServer(): McpServer {
     server,
     "zotero_create_item",
     "Add an item to Zotero",
-    "Add a new item to the Zotero library. Provide itemType plus the fields dictionary — use zotero_get_template first if unsure which fields apply.",
+    "Add a new item to the Zotero library. Provide itemType plus the fields dictionary — use zotero_get_template first if unsure which fields or creator types the item type takes.",
     {
       itemType:       z.string().describe("Zotero item type, e.g. 'journalArticle', 'book', 'webpage', 'thesis', 'report', 'bookSection'"),
       title:          z.string().optional(),
@@ -2048,7 +2117,7 @@ export function createServer(): McpServer {
       itemKey:  z.string().describe("Key of the item to change"),
       fields:   z.record(z.string(), z.string()).optional().describe("Field names and their new values, e.g. { \"title\": \"...\", \"date\": \"2021\" }"),
       creators: z.array(z.object({
-        creatorType: z.string().optional().describe("author (default), editor, translator, ..."),
+        creatorType: z.string().optional().describe("author (default), editor, translator, ... One the item's type takes: see zotero_get_template"),
         firstName:   z.string().optional(),
         lastName:    z.string().optional(),
         name:        z.string().optional().describe("For an organisation or a single-part name"),
@@ -2143,15 +2212,19 @@ export function createServer(): McpServer {
   addTool(
     server,
     "zotero_get_template",
-    "Get the fields of a Zotero item type",
-    "Get the blank field template for a Zotero item type — shows every valid field name so create_item can be called correctly.",
-    { itemType: z.string().describe("e.g. 'journalArticle', 'book', 'thesis'") },
+    "Get Zotero item types and their fields",
+    "What a Zotero item type is made of, to fill in zotero_create_item and zotero_update_item correctly. " +
+    "With itemType: the fields the type takes, in Zotero's order, each with the name Zotero shows for it (`bookTitle` is \"Book Title\"); " +
+    "the creator types it takes, the usual one first (a film has a director, not an author); and `template`, a blank item of the type. " +
+    "Zotero refuses a field or a creator type the item's type does not take, so check here when unsure. " +
+    "With no itemType: the list of item types. Nothing is read from the user's library.",
+    { itemType: z.string().optional().describe("e.g. 'journalArticle', 'book', 'thesis'. Leave out for the list of types") },
     async ({ itemType }) => {
       try {
-        const tmpl = await getItemTemplate(itemType);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ template: tmpl }) }] };
+        const result = await describeItemType(itemType);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );

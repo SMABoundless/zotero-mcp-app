@@ -25,7 +25,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_update_item` — change an item's fields and creators; reports each value before and after, and saves nothing if the item changed elsewhere in the meantime
 - `zotero_move_items` — add items to collections or take them out (taking out never deletes)
 - `zotero_remove_tags` — take tags off an item
-- `zotero_get_template` — get the blank schema for an item type
+- `zotero_get_template` — the list of item types, or for one type the fields it takes with the names Zotero shows, the creator types it takes (the usual one first), and a blank item
 
 **Undo**
 - `zotero_list_changes` — the changes this app has made, newest first, with values before and after and the id that undoes each
@@ -203,6 +203,10 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "Find the passage in the Field article where she defines carbon stock."
 > Claude calls `zotero_search_fulltext`, which returns the passages around the words, and `zotero_get_fulltext` to read more around one of them. Put a phrase in "quotes" to keep its words together.
 
+**Check what an item type takes**
+> "What fields does a book section have, and who can be credited on a film?"
+> Claude calls `zotero_get_template`. With no type it lists the item types; with one it gives the fields, the creator types and a blank item. Nothing is read from your library.
+
 **Annotate with notes/tags**
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
@@ -227,7 +231,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 161 tests; none of them contacts Zotero or a lookup service
+npm test                          # 168 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
