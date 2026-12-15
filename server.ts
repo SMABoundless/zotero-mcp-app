@@ -17,6 +17,7 @@ import { isKey, type Opener } from "./desktop.js";
 import { annotationPage, appendToNote, collectionLink, embedded, inReadingOrder, MAX_NOTE_CHARS, MAX_NOTE_LENGTH, noteHtml, openLink, replaceNote, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
 import { findPassages, parseQuery, termText, type Passage } from "./passages.js";
 import { createPacer, inBatches, MAX_PER_WRITE } from "./rate-limit.js";
+import { candidate, findDuplicates, type Candidate, type DuplicateSet, type MatchedOn } from "./duplicates.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -26,7 +27,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.18.0";
+export const APP_VERSION = "1.19.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -452,11 +453,21 @@ export interface Recorded {
   not_recorded?: string;
 }
 
+// The ids this server has given out. An id is made from the time and a random part, so two changes
+// in the same millisecond could draw the same one, and undo would then take one change for the other.
+const issuedChangeIds = new Set<string>();
+function freshChangeId(): string {
+  let id = newChangeId();
+  while (issuedChangeIds.has(id)) id = newChangeId();
+  issuedChangeIds.add(id);
+  return id;
+}
+
 async function recordChange(lib: LibrarySpec, tool: string, summary: string, steps: Step[], undo?: { undoes: string; partial: boolean }): Promise<Recorded> {
   const file = changeLogFile();
   if (!file) return {};
   const change: Change = {
-    id: newChangeId(), at: new Date().toISOString(), tool, library: { type: lib.type, id: lib.id }, summary, steps,
+    id: freshChangeId(), at: new Date().toISOString(), tool, library: { type: lib.type, id: lib.id }, summary, steps,
     ...(undo ? { undoes: undo.undoes, ...(undo.partial ? { partial: true } : {}) } : {}),
   };
   try {
@@ -713,6 +724,178 @@ export function collectionRows(cols: ZoteroCollection[]): CollectionRow[] {
   const inside = new Map<string, number>();
   for (const c of cols) if (c.data.parentCollection) inside.set(c.data.parentCollection, (inside.get(c.data.parentCollection) ?? 0) + 1);
   return cols.map(c => ({ key: c.key, name: c.data.name, parentCollection: c.data.parentCollection || null, numItems: c.meta?.numItems ?? 0, numCollections: inside.get(c.key) ?? 0 }));
+}
+
+// ── Duplicates ────────────────────────────────────────────────────────────────
+
+/** What is remembered of one library between calls, so that only the first reads all of it */
+export interface LibraryScan {
+  /** The library's version when it was last read: the next call asks only for what changed after it */
+  version: number;
+  items: Map<string, Candidate>;
+  /** Worked out when first asked for, and again after the items change */
+  sets: DuplicateSet[] | null;
+  /** False until the whole library has been read once */
+  complete: boolean;
+  running?: Promise<void>;
+  /** How far the first reading has come */
+  read: number;
+  of: number;
+  /** Set when the library changed while it was being read, so an item may have been missed */
+  unsure?: boolean;
+  error?: string;
+  how: "the whole library was read" | "only what changed since the last call was read" | "nothing had changed since the last call";
+}
+/** One per server: a library's items by "user/ID" or "group/ID" */
+export type DuplicateScans = Map<string, LibraryScan>;
+
+export interface DuplicateItem {
+  key: string;
+  itemType: string;
+  title: string;
+  creators: string[];
+  year?: string;
+  DOI?: string;
+  ISBN?: string;
+  dateAdded: string;
+  /** How many notes and files the item has */
+  numChildren: number;
+  link: string;
+}
+
+export interface DuplicatesResult {
+  ok: boolean;
+  message: string;
+  /** True when the library is still being read: ask again */
+  scanning?: boolean;
+  /** How many sets there are in all */
+  total: number;
+  start: number;
+  sets: { matchedOn: MatchedOn[]; items: DuplicateItem[] }[];
+  hasMore: boolean;
+  /** How many items were compared, and how fresh the reading is */
+  scanned?: { items: number; how: LibraryScan["how"] };
+}
+
+const NOT_COMPARED = new Set(["attachment", "note", "annotation"]);
+const SCAN_PAGE = 100;
+
+/** Reads every top-level item of the library, a hundred at a time, several pages at once. */
+async function readWholeLibrary(lib: LibrarySpec, scan: LibraryScan): Promise<void> {
+  const page = (start: number) => zoteroFetch(lib, "/items/top", { query: { itemType: "-attachment", limit: SCAN_PAGE, start, sort: "dateAdded", direction: "asc" } });
+  const seen = new Set<string>();
+  const take = (body: unknown): void => {
+    for (const raw of body as ZoteroItemRaw[]) {
+      seen.add(raw.key);
+      if (!NOT_COMPARED.has(raw.data.itemType)) scan.items.set(raw.key, candidate(raw));
+    }
+    scan.read = seen.size;
+  };
+  const first = await page(0);
+  const total = parseInt(first.res.headers.get("Total-Results") ?? "0", 10) || (first.body as unknown[]).length;
+  scan.version = parseInt(first.res.headers.get("Last-Modified-Version") ?? "0", 10) || 0;
+  scan.of = total;
+  take(first.body);
+  const starts: number[] = [];
+  for (let start = SCAN_PAGE; start < total; start += SCAN_PAGE) starts.push(start);
+  // The pacer lets four requests through at a time
+  await Promise.all(starts.map(async start => take((await page(start)).body)));
+  // Something added or removed meanwhile shifts the pages, and an item can slip between two of them
+  scan.unsure = seen.size !== total;
+  scan.complete = true;
+  scan.sets = null;
+  scan.how = "the whole library was read";
+}
+
+/** Brings what is remembered up to date: only the items changed since the last reading are asked for. */
+async function readWhatChanged(lib: LibrarySpec, scan: LibraryScan): Promise<void> {
+  let changed = false;
+  let version = scan.version;
+  for (let start = 0, total = 1; start < total; start += SCAN_PAGE) {
+    // Items now in the trash are asked for too, so that they can be taken out of the comparison
+    const { res, body } = await zoteroFetch(lib, "/items/top", { query: { since: scan.version, includeTrashed: 1, limit: SCAN_PAGE, start, sort: "dateAdded", direction: "asc" } });
+    if (start === 0) {
+      version = parseInt(res.headers.get("Last-Modified-Version") ?? "0", 10) || scan.version;
+      total = parseInt(res.headers.get("Total-Results") ?? "0", 10) || (body as unknown[]).length;
+    }
+    for (const raw of body as ZoteroItemRaw[]) {
+      if (raw.data.deleted || NOT_COMPARED.has(raw.data.itemType)) changed = scan.items.delete(raw.key) || changed;
+      else { scan.items.set(raw.key, candidate(raw)); changed = true; }
+    }
+  }
+  if (version !== scan.version) {
+    // What was deleted for good, in Zotero itself, is no longer listed anywhere but here
+    const { body } = await zoteroFetch(lib, "/deleted", { query: { since: scan.version } });
+    for (const key of (body as { items?: string[] } | null)?.items ?? []) changed = scan.items.delete(key) || changed;
+  }
+  scan.version = version;
+  if (changed) scan.sets = null;
+  scan.how = changed ? "only what changed since the last call was read" : "nothing had changed since the last call";
+}
+
+/**
+ * Sets of likely duplicates in a library, by the rules of Zotero's own
+ * Duplicate Items view (duplicates.ts). Only reads. The first call reads every
+ * top-level item, which takes a while in a large library: if it takes longer
+ * than `waitMs`, the answer says how far it has come and the reading goes on,
+ * so that the next call finds it done. Later calls ask only for what changed.
+ */
+export async function listDuplicates(
+  libInput: LibraryInput | undefined,
+  input: { limit?: number; start?: number; rescan?: boolean },
+  scans: DuplicateScans,
+  waitMs = 40_000,
+): Promise<DuplicatesResult> {
+  const lib = resolveLibrary(libInput);
+  const id = `${lib.type}/${lib.id}`;
+  const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+  const start = Math.max(input.start ?? 0, 0);
+  let scan = scans.get(id);
+  // A reading that failed, or one asked to be done again, starts from nothing
+  if (scan && !scan.running && (!scan.complete || input.rescan)) scan = undefined;
+  if (!scan) {
+    const fresh: LibraryScan = { version: 0, items: new Map(), sets: null, complete: false, read: 0, of: 0, how: "the whole library was read" };
+    scans.set(id, fresh);
+    fresh.running = readWholeLibrary(lib, fresh).catch((e) => { fresh.error = errMsg(e); }).finally(() => { fresh.running = undefined; });
+    scan = fresh;
+  } else if (!scan.running) {
+    const known = scan;
+    known.running = readWhatChanged(lib, known).catch((e) => { known.error = errMsg(e); }).finally(() => { known.running = undefined; });
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([scan.running, new Promise<void>((done) => { timer = setTimeout(done, waitMs); })]);
+  clearTimeout(timer);
+  if (scan.error) {
+    scans.delete(id);
+    throw new Error(scan.error);
+  }
+  if (scan.running) {
+    return {
+      ok: true, scanning: true, total: 0, start, sets: [], hasMore: false,
+      message: `Still reading the library: ${scan.read.toLocaleString("en-US")} of ${scan.of.toLocaleString("en-US")} items so far. The reading goes on meanwhile; ask again in a little while for the duplicates.`,
+    };
+  }
+
+  scan.sets ??= findDuplicates([...scan.items.values()]);
+  const shown = scan.sets.slice(start, start + limit).map(set => ({
+    matchedOn: set.matchedOn,
+    items: set.keys.map((key): DuplicateItem => {
+      const item = scan.items.get(key)!;
+      return {
+        key, itemType: item.itemType, title: item.title || "(untitled)", creators: item.creators.length > 4 ? [...item.creators.slice(0, 3), `and ${item.creators.length - 3} more`] : item.creators,
+        ...(item.year ? { year: item.year } : {}), ...(item.doi ? { DOI: item.doi } : {}), ...(item.isbn ? { ISBN: item.isbn } : {}),
+        dateAdded: item.dateAdded, numChildren: item.numChildren, link: selectLink(lib, key),
+      };
+    }),
+  }));
+  const total = scan.sets.length;
+  const among = `${count(scan.items.size, "item")}`.replace(/^\d+/, n => Number(n).toLocaleString("en-US"));
+  const said = [total === 0 ? `No likely duplicates among ${among}.`
+    : `Found ${count(total, "set")} of likely duplicates among ${among}${shown.length === 0 ? `; none from number ${start + 1} on` : total > shown.length ? `; sets ${start + 1} to ${start + shown.length} are listed` : ""}.`];
+  if (total > 0) said.push("In each set the item added first comes first. Check that a set is one work, and not for example a preprint and its published article, before treating it as duplicates.");
+  if (scan.unsure) said.push("The library changed while it was being read, so an item may have been missed: rescan reads it again.");
+  return { ok: true, total, start, sets: shown, hasMore: start + shown.length < total, scanned: { items: scan.items.size, how: scan.how }, message: said.join(" ") };
 }
 
 // ── The trash ─────────────────────────────────────────────────────────────────
@@ -1965,6 +2148,11 @@ export async function editNote(
   const old = String(raw.data.note ?? "");
   const title = noteSnippet(old);
   if (raw.data.deleted) return refuse(`The note ${named(title)} is in the trash. Restore it with zotero_restore_from_trash before changing it.`);
+  // A note goes to the trash with its item without being marked itself
+  if (raw.data.parentItem && isKey(raw.data.parentItem)) {
+    const above = (await zoteroFetch(lib, "/items", { query: { itemKey: raw.data.parentItem, includeTrashed: 1, limit: 1 } })).body as ZoteroItemRaw[];
+    if (above[0]?.data.deleted) return refuse(`The note ${named(title)} belongs to an item that is in the trash (${raw.data.parentItem}). Restore that item with zotero_restore_from_trash before changing the note.`);
+  }
   const given = noteHtml(input.note);
   if (!given) return refuse(mode === "append" ? "Give the text to add to the note." : "Give the note's new text. To remove a note, move it to the trash with zotero_trash.");
   if (mode === "replace" && input.version === undefined) {
@@ -2153,7 +2341,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
   "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags", "zotero_list_changes", "zotero_status",
-  "zotero_get_notes", "zotero_search_fulltext",
+  "zotero_get_notes", "zotero_search_fulltext", "zotero_list_duplicates",
 ]);
 
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash", "zotero_edit_note"]);
@@ -2204,8 +2392,10 @@ function addTool<Shape extends z.ZodRawShape>(
  * given only when the server runs where Zotero does (see main.ts); without
  * it, the tools that show things in Zotero answer with the link instead.
  */
-export function createServer(options: { open?: Opener } = {}): McpServer {
+export function createServer(options: { open?: Opener; scanWaitMs?: number } = {}): McpServer {
   const server = new McpServer({ name: APP_NAME, version: APP_VERSION }, { instructions: INSTRUCTIONS });
+  // What this server has read of each library for zotero_list_duplicates; it lasts as long as the server runs
+  const scans: DuplicateScans = new Map();
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
   registerAppTool(
@@ -2232,6 +2422,7 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         "  zotero_list_collections  — browse the folder tree, or the collections in the trash",
         "  zotero_search            — search items; filter by collection, item type and tags; sort; or search the trash",
         "  zotero_list_tags         — the tags in use, most used first",
+        "  zotero_list_duplicates   — sets of likely duplicate items, by the rules of Zotero's Duplicate Items view",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_notes         — an item's notes in full, and the highlights and comments made on its PDFs",
         "  zotero_search_fulltext   — search inside the files, with the passages where the words occur",
@@ -2326,6 +2517,34 @@ export function createServer(options: { open?: Opener } = {}): McpServer {
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── list_duplicates ──────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_list_duplicates",
+    "List likely duplicate Zotero items",
+    "List sets of likely duplicates in a library, by the rules of Zotero's own Duplicate Items view: items with the same DOI, books with the same ISBN, " +
+    "and items with the same title (capitals, accents and punctuation aside) that share an author and whose years are no more than one apart. " +
+    "Each set says what linked it (matchedOn) and lists its items, the one added first at the front, with type, year, and how many notes and files each has. " +
+    "It only reads. The first call reads the whole library, which can take most of a minute in a large one: if the answer has scanning, ask again shortly. " +
+    "Later calls read only what changed. A set is a suggestion: check it is one work, not for example a preprint and its published article. " +
+    "This app does not merge items; Zotero's Duplicate Items view does, keeping the notes, files, tags and collections of each. " +
+    "Moving one of a set to the trash with zotero_trash takes its notes and files with it, so get the user's go-ahead for each set.",
+    {
+      limit:   z.number().int().min(1).max(100).optional().default(20).describe("Sets per page"),
+      start:   z.number().int().min(0).optional().default(0).describe("The set to start from, counting from 0"),
+      rescan:  z.boolean().optional().describe("Read the whole library again, not only what changed since the last call"),
+      library: LibrarySchema,
+    },
+    async ({ limit, start, rescan, library }) => {
+      try {
+        const result = await listDuplicates(library, { limit, start, rescan }, scans, options.scanWaitMs);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );

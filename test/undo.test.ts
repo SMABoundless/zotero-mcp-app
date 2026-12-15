@@ -308,3 +308,25 @@ test("a change in a group library is undone in that library, whichever is the de
     assert.ok(calls.every(c => c.url.pathname.startsWith("/groups/222")), "the personal library is never touched");
   }, { ZOTERO_GROUP_IDS: "222" });
 });
+
+test("changes made in the same millisecond still get ids of their own", async () => {
+  // An id is the time and a random part: with the random part held still, only the time tells two changes apart
+  const realRandom = Math.random;
+  Math.random = () => 0.5;
+  try {
+    const lib = fakeLibrary([{ key: "ITEM0001", version: 7, data: article() }], { template: TEMPLATE });
+    await withLibrary(lib, async ({ call }) => {
+      const ids: string[] = [];
+      for (const title of ["One", "Two", "Three", "Four", "Five", "Six"]) {
+        const edit = await call<{ ok: boolean; changeId: string }>("zotero_update_item", { itemKey: "ITEM0001", fields: { title } });
+        ids.push(edit.changeId);
+      }
+      assert.equal(new Set(ids).size, ids.length, "no id is given twice");
+      const undo = await call<Undo>("zotero_undo");
+      assert.equal(undo.undid?.changeId, ids.at(-1), "the latest change is the one reversed");
+      assert.equal(lib.item("ITEM0001").data.title, "Five");
+    });
+  } finally {
+    Math.random = realRandom;
+  }
+});

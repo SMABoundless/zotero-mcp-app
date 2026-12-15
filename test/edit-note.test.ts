@@ -265,3 +265,17 @@ test("a note's text is not changed through zotero_update_item, which points to t
     assert.equal(writes(h).length, 0);
   });
 });
+
+test("a note whose item is in the trash is not changed, though the note carries no mark of its own", async () => {
+  const lib = fakeLibrary([
+    { key: "ITEM0009", version: 10, data: { itemType: "book", title: "Thrown away", deleted: 1 } },
+    { key: "NOTE0009", version: 11, data: { itemType: "note", parentItem: "ITEM0009", note: "<p>Went with it</p>" } },
+  ]);
+  await withLibrary(lib, async (h) => {
+    const refused = await h.call<Result>("zotero_edit_note", { itemKey: "NOTE0009", note: "More" });
+    assert.deepEqual([refused.isError, refused.message], [true, "The note “Went with it” belongs to an item that is in the trash (ITEM0009). Restore that item with zotero_restore_from_trash before changing the note."]);
+    assert.equal(writes(h).length, 0);
+    lib.edit("ITEM0009", { deleted: 0 });
+    assert.equal((await h.call<Result>("zotero_edit_note", { itemKey: "NOTE0009", note: "More" })).ok, true, "once the item is restored the note can be changed");
+  });
+});

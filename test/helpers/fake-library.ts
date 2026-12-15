@@ -20,6 +20,8 @@ export interface FakeLibrary {
   edit: (key: string, fields: Record<string, unknown>) => void;
   /** Removes an item for good, as emptying the trash would */
   purge: (key: string) => void;
+  /** Adds an item as if it were made in Zotero itself */
+  add: (item: { key: string; data: Record<string, unknown> }) => void;
   /** Makes the next write to this item or collection fail as changed elsewhere */
   refuseNext: (key: string) => void;
   /** The collection as the library holds it now */
@@ -44,11 +46,14 @@ export function fakeLibrary(
     } }];
   }));
   const refuse = new Set<string>();
+  const purged: { key: string; version: number }[] = [];
   let libraryVersion = Math.max(100, ...start.map(i => i.version ?? 1));
   let made = 0;
   let madeCollections = 0;
 
-  const shown = (i: FakeItem) => ({ key: i.key, version: i.version, data: { ...i.data, version: i.version }, meta: { numChildren: 0 } });
+  // Zotero gives a date it could read as `parsedDate`; here that is the year, when the date has one
+  const parsed = (i: FakeItem): { parsedDate?: string } => { const year = /\b\d{4}\b/.exec(String(i.data.date ?? ""))?.[0]; return year ? { parsedDate: year } : {}; };
+  const shown = (i: FakeItem) => ({ key: i.key, version: i.version, data: { ...i.data, version: i.version }, meta: { numChildren: 0, ...parsed(i) } });
   const write = (i: FakeItem, fields: Record<string, unknown>): void => {
     const data = { ...i.data, ...fields };
     // Zotero leaves `deleted` off an item that is not in the trash
@@ -66,6 +71,14 @@ export function fakeLibrary(
   const one = (call: Call): FakeItem | undefined => items.get(call.url.pathname.slice(`${prefix}/items/`.length));
   const isItem = (call: Call): boolean => new RegExp(`^${prefix}/items/[A-Z0-9]{8}$`).test(call.url.pathname);
 
+  const topItems = (c: Call): FakeItem[] => {
+    const since = Number(c.url.searchParams.get("since") ?? -1);
+    const withTrash = c.url.searchParams.get("includeTrashed") === "1";
+    const type = c.url.searchParams.get("itemType");
+    const all = [...items.values()].filter(i => !i.data.parentItem && (withTrash || !i.data.deleted) && i.version > since && (type !== "-attachment" || i.data.itemType !== "attachment"));
+    return c.url.searchParams.get("sort") === "dateAdded" ? all.sort((a, b) => String(a.data.dateAdded ?? "").localeCompare(String(b.data.dateAdded ?? ""))) : all;
+  };
+
   // A reply's status is fixed per route, so each kind of answer has its own route
   const routes: Route[] = [
     { match: c => c.method === "GET" && c.url.pathname === "/items/new", reply: opts.template ?? {} },
@@ -74,6 +87,22 @@ export function fakeLibrary(
     { match: c => c.method === "PATCH" && isItem(c) && !one(c), reply: "Item not found", status: 404 },
     { match: c => c.method === "PATCH" && isItem(c) && stale(one(c)!, c.headers.get("If-Unmodified-Since-Version") ?? undefined), reply: "Item has been modified since specified version", status: 412 },
     { match: c => c.method === "PATCH" && isItem(c), reply: (c: Call) => { write(one(c)!, c.body as Record<string, unknown>); return ""; }, status: 204 },
+    {
+      // The items that are not inside another, a page at a time, with how many there are and the library's
+      // version in the headers. `since` keeps only those changed after that version.
+      match: c => c.method === "GET" && c.url.pathname === `${prefix}/items/top`,
+      headers: (c: Call) => ({ "Total-Results": String(topItems(c).length), "Last-Modified-Version": String(libraryVersion) }),
+      reply: (c: Call) => {
+        const from = Number(c.url.searchParams.get("start") ?? 0);
+        return topItems(c).slice(from, from + Number(c.url.searchParams.get("limit") ?? 25)).map(shown);
+      },
+    },
+    {
+      // What was deleted for good after a version
+      match: c => c.method === "GET" && c.url.pathname === `${prefix}/deleted`,
+      headers: () => ({ "Last-Modified-Version": String(libraryVersion) }),
+      reply: (c: Call) => ({ collections: [], items: purged.filter(p => p.version > Number(c.url.searchParams.get("since") ?? 0)).map(p => p.key), searches: [], tags: [], settings: [] }),
+    },
     {
       // What is in the trash, the newest change first; `q` looks in the titles
       match: c => c.method === "GET" && c.url.pathname === `${prefix}/items/trash`,
@@ -169,7 +198,8 @@ export function fakeLibrary(
     routes,
     item: need,
     edit: (key, fields) => write(need(key), fields),
-    purge: key => { items.delete(key); },
+    purge: key => { if (items.delete(key)) purged.push({ key, version: ++libraryVersion }); },
+    add: (item) => { items.set(item.key, { key: item.key, version: ++libraryVersion, data: { key: item.key, ...item.data } }); },
     refuseNext: key => { refuse.add(key); },
     collection: needCollection,
     editCollection: (key, fields) => write(needCollection(key), fields),

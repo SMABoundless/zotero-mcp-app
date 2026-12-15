@@ -24,7 +24,8 @@ export interface Route {
   /** The JSON to reply with, or a function of the request */
   reply: unknown | ((call: Call) => unknown);
   status?: number;
-  headers?: Record<string, string>;
+  /** Headers of the reply, or a function of the request for those that depend on it */
+  headers?: Record<string, string> | ((call: Call) => Record<string, string>);
 }
 
 export interface Harness {
@@ -74,7 +75,7 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
     const text = status === 204 ? null : typeof payload === "string" ? payload : JSON.stringify(payload);
     return new Response(text, {
       status,
-      headers: { "content-type": "application/json", ...route.headers },
+      headers: { "content-type": "application/json", ...(typeof route.headers === "function" ? route.headers(call) : route.headers) },
     });
   }) as typeof fetch;
 
