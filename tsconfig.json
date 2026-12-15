@@ -13,5 +13,5 @@
     "jsx": "react-jsx",
     "skipLibCheck": true
   },
-  "include": ["src", "server.ts", "main.ts", "auth.ts", "lookup.ts", "cite.ts", "edit.ts", "changes.ts", "notes.ts", "passages.ts", "rate-limit.ts", "export.ts", "full-text.ts", "test"]
+  "include": ["src", "server.ts", "main.ts", "auth.ts", "lookup.ts", "cite.ts", "edit.ts", "changes.ts", "desktop.ts", "notes.ts", "passages.ts", "rate-limit.ts", "export.ts", "full-text.ts", "test"]
 }

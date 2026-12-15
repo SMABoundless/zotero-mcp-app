@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { APP_VERSION, READING_VERBS, WRITING_VERBS } from "../server.js";
+import { APP_VERSION, READING_VERBS, SHOWING_VERBS, WRITING_VERBS } from "../server.js";
 import { startHarness, jsonOf, on, type Route } from "./helpers/harness.js";
 
 const ROOT = path.dirname(import.meta.dirname);
@@ -77,10 +77,11 @@ test("every tool has a title whose first word says whether it reads or writes", 
     for (const tool of tools) {
       const first = (tool.title ?? "").split(" ")[0];
       assert.match(tool.title ?? "", /Zotero/, tool.name);
-      const verbs = tool.annotations?.readOnlyHint ? READING_VERBS : WRITING_VERBS;
+      // A tool that neither only reads nor writes shows something in the Zotero program: doing it twice is the same as once
+      const verbs = tool.annotations?.readOnlyHint ? READING_VERBS : tool.annotations?.idempotentHint ? SHOWING_VERBS : WRITING_VERBS;
       assert.ok(verbs.includes(first), `${tool.name}: “${tool.title}” should begin with one of ${verbs.join(", ")}`);
     }
-    assert.equal(READING_VERBS.some(v => WRITING_VERBS.includes(v)), false);
+    assert.equal(new Set([...READING_VERBS, ...WRITING_VERBS, ...SHOWING_VERBS]).size, READING_VERBS.length + WRITING_VERBS.length + SHOWING_VERBS.length, "no verb is in two lists");
   } finally {
     await close();
   }

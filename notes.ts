@@ -72,6 +72,9 @@ const place = (lib: LibraryRef): string => (lib.type === "user" ? "library" : `g
 /** A link the Zotero program opens to show an item in its window. */
 export const selectLink = (lib: LibraryRef, itemKey: string): string => `zotero://select/${place(lib)}/items/${itemKey}`;
 
+/** A link the Zotero program opens to show a collection in its window. */
+export const collectionLink = (lib: LibraryRef, collectionKey: string): string => `zotero://select/${place(lib)}/collections/${collectionKey}`;
+
 /** A link the Zotero program opens to show a file, at a page or an annotation when given. */
 export function openLink(lib: LibraryRef, attachmentKey: string, at: { page?: number; annotation?: string } = {}): string {
   const query = [at.page ? `page=${at.page}` : "", at.annotation ? `annotation=${at.annotation}` : ""].filter(Boolean).join("&");

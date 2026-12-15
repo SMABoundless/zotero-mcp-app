@@ -3,6 +3,7 @@ import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import type { NextFunction, Request, Response } from "express";
 import { accessSettings, isAllowed, presentedToken } from "./auth.js";
+import { systemOpener } from "./desktop.js";
 import { describeFullTextConfig, fullTextConfig } from "./full-text.js";
 import {
   changeLogFile,
@@ -180,7 +181,9 @@ async function startStreamableHTTPServer(): Promise<void> {
 }
 
 async function startStdioServer(): Promise<void> {
-  await createServer().connect(new StdioServerTransport());
+  // Started this way, the server is on the user's own computer, so it may hand links to the Zotero program there.
+  // Over HTTP it may be anywhere, and it is given no way to open them.
+  await createServer({ open: systemOpener() }).connect(new StdioServerTransport());
 }
 
 async function main() {

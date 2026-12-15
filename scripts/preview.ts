@@ -88,10 +88,16 @@ const HOST = `
       return {
         item,
         notes: [{ key: "N1", snippet: "A made-up note", text: "A made-up note.\\nIts second line shows that lines are kept.", tags: [] }],
-        attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [], annotations: 4 }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [], annotations: 0 }],
+        attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [], annotations: 4, opens: true }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [], annotations: 0, opens: false }],
         raw: rawOf(item),
       };
     },
+    // Showing an item works; opening a file answers as a server does that is not on the user's computer
+    zotero_select: (a) => ({ ok: true, opened: true, link: "zotero://select/library/items/" + a.itemKey, key: a.itemKey, title: "A made-up item", message: "Asked Zotero to select the item." }),
+    zotero_open: (a) => a.annotationKey
+      ? { ok: true, opened: true, link: "zotero://open-pdf/library/items/A1?page=2&annotation=" + a.annotationKey, key: "A1", title: "A made-up item", page: 2, message: "Asked Zotero to open the file." }
+      : { ok: false, opened: false, link: "zotero://open-pdf/library/items/" + a.itemKey, key: a.itemKey, title: "A made-up item",
+          message: "This server is not running where it can reach the Zotero program: that needs a desktop app to start it on a Mac that has Zotero. The user can follow this link themselves on a computer with Zotero: zotero://open-pdf/library/items/" + a.itemKey },
     zotero_get_notes: () => ({
       ok: true, notes: [],
       annotations: [

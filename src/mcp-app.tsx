@@ -14,7 +14,7 @@ import {
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.14.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.15.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -52,7 +52,7 @@ interface SearchResult {
 interface ItemDetail {
   item: SimpleItem;
   notes: Array<{ key: string; snippet: string; text?: string; tags: string[] }>;
-  attachments: Array<{ key: string; title: string; url: string; tags: string[]; /** How many reader annotations the file has */ annotations?: number }>;
+  attachments: Array<{ key: string; title: string; url: string; tags: string[]; /** How many reader annotations the file has */ annotations?: number; /** Whether Zotero's reader opens the file */ opens?: boolean }>;
   /** Every field of the item as Zotero stores it, for editing */
   raw?: Record<string, unknown>;
 }
@@ -162,6 +162,38 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
     <button type="button" className={`copy-button copy-${state}`} onClick={copy} aria-live="polite">
       {state === "copied" ? "Copied" : state === "failed" ? "Copy failed" : label ? `Copy ${label}` : "Copy"}
     </button>
+  );
+}
+
+/**
+ * A button that shows something in the Zotero program: an item in its window, or a file in its reader.
+ * The server hands Zotero a link when it runs on the same computer. When it does not, or the computer
+ * refuses, the reason is shown with the link, which does the same when followed by hand.
+ */
+function InZotero({ tool, args, label, quiet }: { tool: "zotero_select" | "zotero_open"; args: Record<string, unknown>; label: string; quiet?: boolean }) {
+  const [state, setState] = useState<{ busy?: boolean; ok?: boolean; text?: string; link?: string }>({});
+  const go = async () => {
+    setState({ busy: true });
+    try {
+      const r = await callTool<{ ok: boolean; message: string; link?: string }>(tool, { ...args, focus: true });
+      // With a link in a refusal, the thing exists but Zotero could not be reached from the server: the link is the way round
+      setState(r.ok ? { ok: true, text: "Sent to Zotero." }
+        : r.link ? { ok: false, text: "Zotero could not be opened from here. This link does the same on a computer that has Zotero:", link: r.link }
+        : { ok: false, text: r.message });
+    } catch (e) {
+      setState({ ok: false, text: `Zotero could not be asked. ${message(e)}` });
+    }
+  };
+  return (
+    <span className="in-zotero">
+      <button type="button" className={quiet ? "link-button" : "button is-quiet"} disabled={state.busy} onClick={go}>{state.busy ? "Asking Zotero…" : label}</button>
+      {state.ok && <span className="meta" role="status">{state.text}</span>}
+      {state.ok === false && (
+        <span className="error in-zotero-problem" role="alert">
+          {state.text} {state.link && <><code>{state.link}</code> <CopyButton text={state.link} label="link" /></>}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -759,6 +791,7 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
         ) : detail.raw && (
           <div className="button-row" style={{ marginTop: 10 }}>
             <button type="button" className="button is-quiet" onClick={() => { setEditing(true); setStatus(null); }}>Edit details</button>
+            <InZotero tool="zotero_select" args={{ itemKey: it.key, library }} label="Show in Zotero" />
           </div>
         )}
 
@@ -878,7 +911,8 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
               {detail.attachments.map((a) => (
                 <li key={a.key}>
                   {a.url && isWebUrl(a.url) ? <a href={a.url}>{a.title}</a> : a.title}{" "}
-                  <span className="meta">key <code>{a.key}</code></span>
+                  <span className="meta">key <code>{a.key}</code></span>{" "}
+                  {a.opens && <InZotero tool="zotero_open" args={{ itemKey: a.key, library }} label="Open in Zotero" quiet />}
                   {(a.annotations ?? 0) > 0 && <Annotations attachmentKey={a.key} count={a.annotations ?? 0} library={library} />}
                 </li>
               ))}
@@ -932,6 +966,7 @@ function Annotations({ attachmentKey, count, library }: { attachmentKey: string;
               {a.annotationText && <div className="annotation-text">“{a.annotationText}”</div>}
               {a.annotationComment && <div className="annotation-comment">{a.annotationComment}</div>}
               {!a.annotationText && !a.annotationComment && <div className="meta">No text: open the file in Zotero to see it.</div>}
+              <div className="annotation-open"><InZotero tool="zotero_open" args={{ itemKey: attachmentKey, annotationKey: a.key, library }} label="Open here in Zotero" quiet /></div>
             </li>
           ))}
         </ul>

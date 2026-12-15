@@ -8,6 +8,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Opener } from "../../desktop.js";
 import { createServer, zoteroPacer } from "../../server.js";
 
 export interface Call {
@@ -39,8 +40,11 @@ export interface Harness {
 
 const SETTINGS = ["ZOTERO_API_KEY", "ZOTERO_USER_ID", "ZOTERO_GROUP_IDS", "ZOTERO_DEFAULT_LIBRARY", "ZOTERO_CHANGE_LOG"] as const;
 
-/** Starts a server and client with made-up settings, and `fetch` answering from `routes` (first match wins). */
-export async function startHarness(routes: Route[], env: Partial<Record<(typeof SETTINGS)[number], string>> = {}): Promise<Harness> {
+/**
+ * Starts a server and client with made-up settings, and `fetch` answering from `routes` (first match wins).
+ * The server can open nothing on this computer unless a test passes its own stand-in as `open`.
+ */
+export async function startHarness(routes: Route[], env: Partial<Record<(typeof SETTINGS)[number], string>> = {}, open?: Opener): Promise<Harness> {
   const calls: Call[] = [];
   const unmatched: Call[] = [];
   const realFetch = globalThis.fetch;
@@ -76,7 +80,7 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
 
   // A wait one test's replies asked for must not hold up the next test
   zoteroPacer.reset();
-  const server = createServer();
+  const server = createServer({ open });
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
