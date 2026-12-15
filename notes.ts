@@ -53,6 +53,8 @@ export interface Note {
   title: string;
   tags: string[];
   dateModified?: string;
+  /** Goes up each time the note is changed. zotero_edit_note takes it, to tell whether the note was edited after it was read */
+  version: number;
   content: string;
   /** Shows the note in the Zotero program, on a computer that has it */
   link: string;
@@ -126,3 +128,68 @@ export function inReadingOrder(raws: RawAnnotation[]): RawAnnotation[] {
 export const textSize = (notes: Note[], annotations: Annotation[]): number =>
   notes.reduce((n, note) => n + note.content.length, 0)
   + annotations.reduce((n, a) => n + (a.annotationText?.length ?? 0) + (a.annotationComment?.length ?? 0), 0);
+
+// ── Writing a note ────────────────────────────────────────────────────────────
+
+/** The longest note Zotero's server takes, in characters */
+export const MAX_NOTE_LENGTH = 500_000;
+
+// The tags a note is written with. Anything else between angle brackets, such as <Lovelace> or <0.05>, is taken for words.
+const HTML_TAG = /<\/?(?:p|br|div|span|h[1-6]|ul|ol|li|b|i|u|s|em|strong|a|blockquote|pre|code|table|thead|tbody|tr|td|th|img|sub|sup|strike|hr)(?:\s[^>]*)?\/?>/i;
+
+/**
+ * Text for a note, as the HTML Zotero stores. HTML is kept as it is. Plain
+ * text becomes paragraphs: a blank line starts a new one, and a line break
+ * inside one is kept.
+ */
+export function noteHtml(text: string): string {
+  const given = text.trim();
+  if (HTML_TAG.test(given)) return given;
+  // An "&" that already begins an entity is left as it is
+  const safe = (part: string): string => part.replace(/&(?![a-z]+;|#\d+;|#x[0-9a-f]+;)/gi, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return given.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean).map(p => `<p>${safe(p).replace(/\s*\n\s*/g, "<br>")}</p>`).join("");
+}
+
+/**
+ * The one div Zotero's note editor wraps a note in, when the whole note sits
+ * inside it. The opening tag carries what the editor needs (the version of
+ * its format, and details of the sources cited), so it is kept as it is.
+ */
+export function splitWrapper(html: string): { open: string; inner: string; close: string } | null {
+  const whole = /^\s*(<div\b[^>]*>)([\s\S]*)(<\/div>)\s*$/i.exec(html);
+  if (!whole || !/\bdata-schema-version\s*=|\bclass\s*=\s*["'][^"']*\bzotero-note\b/i.test(whole[1])) return null;
+  // The last closing tag belongs to the first div only if every div between them is closed in turn
+  let depth = 0;
+  for (const tag of whole[2].matchAll(/<(\/?)div\b[^>]*>/gi)) {
+    depth += tag[1] ? -1 : 1;
+    if (depth < 0) return null;
+  }
+  return depth === 0 ? { open: whole[1], inner: whole[2], close: whole[3] } : null;
+}
+
+/** A note with more HTML added at its end: inside the editor's wrapper, when the note has one. */
+export function appendToNote(old: string, added: string): string {
+  const piece = splitWrapper(added)?.inner ?? added;
+  const wrapped = splitWrapper(old);
+  return wrapped ? `${wrapped.open}${wrapped.inner}${piece}${wrapped.close}` : `${old}${piece}`;
+}
+
+/** A note's new HTML in place of the old: the editor's wrapper is kept unless the new HTML brings its own. */
+export function replaceNote(old: string, next: string): string {
+  if (splitWrapper(next)) return next;
+  const wrapped = splitWrapper(old);
+  return wrapped ? `${wrapped.open}${next}${wrapped.close}` : next;
+}
+
+/**
+ * What a note's HTML holds besides its words: the keys of the images placed in
+ * it (each a file of its own, kept under the note), and how many citations and
+ * highlights it has that lead back to their sources.
+ */
+export function embedded(html: string): { images: string[]; citations: number; highlights: number } {
+  return {
+    images: [...new Set([...html.matchAll(/\bdata-attachment-key\s*=\s*["']([A-Z0-9]{8})["']/gi)].map(m => m[1].toUpperCase()))],
+    citations: [...html.matchAll(/\bdata-citation\s*=/gi)].length,
+    highlights: [...html.matchAll(/\bdata-annotation\s*=/gi)].length,
+  };
+}

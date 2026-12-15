@@ -268,6 +268,12 @@ const describeField = (step: Step, field: string): string => (step.object === "c
 /** Where a collection sits: inside another, named by its key, or at the top level, which Zotero stores as false. */
 const place = (parent: unknown): string => (typeof parent === "string" && parent ? `inside ${parent}` : "the top level");
 
+/** A note's text is too long to quote before and after, and its start is often the same in both: its length is said instead. */
+const noteChange = (from: unknown, to: unknown): string => {
+  const size = (v: unknown): string => (typeof v === "string" ? v.length : 0).toLocaleString("en-US");
+  return `text changed, from ${size(from)} to ${size(to)} characters`;
+};
+
 /** One step in words: which item or collection, and what happened to it. */
 export function describeStep(step: Step): string {
   const item = `${step.object === "collection" ? "collection " : ""}${step.itemKey} ${quoted(step.title)}`;
@@ -276,7 +282,7 @@ export function describeStep(step: Step): string {
     case "trashed":  return `${item}: moved to the trash`;
     case "restored": return `${item}: restored from the trash`;
     case "fields":   return `${item}: ${step.changes.map(c => (step.object === "collection" && c.field === "parentCollection"
-      ? `moved from ${place(c.from)} to ${place(c.to)}` : `${c.field} ${quoted(c.from)} → ${quoted(c.to)}`)).join("; ")}`;
+      ? `moved from ${place(c.from)} to ${place(c.to)}` : c.field === "note" ? noteChange(c.from, c.to) : `${c.field} ${quoted(c.from)} → ${quoted(c.to)}`)).join("; ")}`;
     case "tags":     return `${item}: ${[step.added.length > 0 ? `tags added: ${names(step.added)}` : "", step.removed.length > 0 ? `tags removed: ${names(step.removed)}` : ""].filter(Boolean).join("; ")}`;
     case "collections": return `${item}: ${[step.added.length > 0 ? `added to ${step.added.join(", ")}` : "", step.removed.length > 0 ? `taken out of ${step.removed.join(", ")}` : ""].filter(Boolean).join("; ")}`;
   }
