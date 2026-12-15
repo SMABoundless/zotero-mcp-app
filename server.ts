@@ -13,7 +13,8 @@ import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, 
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
 import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
-import { inReadingOrder, MAX_NOTE_CHARS, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
+import { inReadingOrder, MAX_NOTE_CHARS, openLink, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
+import { findPassages, parseQuery, termText, type Passage } from "./passages.js";
 import { createPacer, inBatches } from "./rate-limit.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
@@ -24,7 +25,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.12.0";
+export const APP_VERSION = "1.13.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -37,7 +38,8 @@ export const INSTRUCTIONS = [
     "zotero_status lists the libraries the API key can reach, the value to pass for each, and whether each can be changed.",
   "Finding things: users often organise topics and projects with collections and tags. When exploring a topic, or when a search returns little, " +
     "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
-    "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both.",
+    "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both. " +
+    "To quote a source or check what it says, zotero_search_fulltext finds the passages inside the files; it matches words, not meaning.",
   "Changing things: tools whose titles begin with Add, Update, Move, Remove or Undo change the library; the others only read. " +
     "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
     "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.",
@@ -870,16 +872,216 @@ export async function getNotes(
   };
 }
 
-export async function getFullText(libInput: LibraryInput | undefined, itemKey: string): Promise<{ content: string; indexedPages?: number; totalPages?: number }> {
-  const lib = resolveLibrary(libInput);
+export interface FullText {
+  content: string;
+  /** For a PDF: how many of its pages Zotero has indexed, and how many it has */
+  indexedPages?: number;
+  totalPages?: number;
+  /** For other files: how many of its characters Zotero has indexed, and how many it has */
+  indexedChars?: number;
+  totalChars?: number;
+  /** When only part was asked for: where it starts, how long the whole text is, and where the next part starts */
+  offset?: number;
+  length?: number;
+  nextOffset?: number;
+}
+
+/** All the text Zotero has indexed for a file, with how much of the file that is. */
+async function indexedText(lib: LibrarySpec, itemKey: string): Promise<FullText> {
   try {
     const { body } = await zoteroFetch(lib, `/items/${itemKey}/fulltext`);
-    const j = body as { content?: string; indexedPages?: number; totalPages?: number };
-    return { content: j.content ?? "", indexedPages: j.indexedPages, totalPages: j.totalPages };
+    const j = body as FullText;
+    return { content: j.content ?? "", indexedPages: j.indexedPages, totalPages: j.totalPages, indexedChars: j.indexedChars, totalChars: j.totalChars };
   } catch (e) {
     if (String(e).includes("404")) return { content: "" };
     throw e;
   }
+}
+
+/**
+ * The text Zotero has indexed for a file, or a part of it: `offset` is where
+ * to start, in characters from 0, and `maxChars` how much to return. Empty
+ * when the file is not indexed.
+ */
+export async function getFullText(libInput: LibraryInput | undefined, itemKey: string, part: { offset?: number; maxChars?: number } = {}): Promise<FullText> {
+  const { content: whole, ...counts } = await indexedText(resolveLibrary(libInput), itemKey);
+  if (part.offset === undefined && part.maxChars === undefined) return { content: whole, ...counts };
+  const offset = Math.min(Math.max(part.offset ?? 0, 0), whole.length);
+  const end = Math.min(whole.length, offset + Math.max(part.maxChars ?? 20_000, 1));
+  return { content: whole.slice(offset, end), ...counts, offset, length: whole.length, ...(end < whole.length ? { nextOffset: end } : {}) };
+}
+
+// ── Searching inside files ────────────────────────────────────────────────────
+
+/** The most text one answer's passages carry */
+const MAX_PASSAGE_CHARS = 50_000;
+/** The most files read when the search is kept to chosen items */
+const MAX_FILES_FOR_KEYS = 50;
+/**
+ * Zotero's index names at most this many files for one term, however many
+ * have it. Found by trying: in a library of 1,844 indexed files, "the" and
+ * every other common word gave 300, and a search on two such words gave only
+ * the files on both lists. A collection is cut from the same lists.
+ */
+const INDEX_GIVES_AT_MOST = 300;
+
+export interface FileHit {
+  /** The file: pass this key to zotero_get_fulltext to read more around a passage */
+  key: string;
+  /** The article or book the file belongs to */
+  parentItem?: string;
+  title: string;
+  creators?: string[];
+  year?: string;
+  contentType?: string;
+  /** How often the terms occur in the file's indexed text */
+  matchCount: number;
+  passages: Passage[];
+  /** Opens the file in the Zotero program, on a computer that has it */
+  link: string;
+  /** Said when something limits what was found in this file */
+  note?: string;
+}
+
+export interface FullTextSearchResult {
+  ok: boolean;
+  message?: string;
+  /** The terms looked for, as they were understood */
+  terms: string[];
+  /** How many files match */
+  total: number;
+  files: FileHit[];
+  /** Where to start for the next files, when there are more */
+  nextStart?: number;
+  /** True when a term is in so many files that Zotero's index may have left some out */
+  mayBeIncomplete?: boolean;
+  missing?: string[];
+}
+
+/**
+ * Finds files whose indexed text has every term of the query, and the
+ * passages where the terms occur. Zotero's index says which files; the app
+ * reads each file's text and finds the places. Kept to chosen items, the app
+ * reads their files itself and does not ask the index. Only reads.
+ */
+export async function searchFullText(
+  libInput: LibraryInput | undefined,
+  input: { query: string; itemKeys?: string[]; collectionKey?: string; limit?: number; start?: number; passagesPerFile?: number },
+): Promise<FullTextSearchResult> {
+  const terms = parseQuery(input.query);
+  const said = terms.map(termText);
+  const none = { terms: said, total: 0, files: [] };
+  if (terms.length === 0) return { ok: false, ...none, message: "Give at least one word to look for." };
+  const keys = [...new Set((input.itemKeys ?? []).map(k => k.trim()).filter(Boolean))];
+  if (keys.length > 0 && input.collectionKey) return { ok: false, ...none, message: "Give itemKeys or collectionKey, not both." };
+  if (keys.length > 25) return { ok: false, ...none, message: `At most 25 items can be searched at once; ${keys.length} were given.` };
+  const lib = resolveLibrary(libInput);
+  const limit = Math.min(Math.max(input.limit ?? 10, 1), 25);
+  const start = Math.max(input.start ?? 0, 0);
+  const perFile = Math.min(Math.max(input.passagesPerFile ?? 3, 1), 10);
+
+  // Which files to read: those Zotero's index names, or the files of the items given
+  let candidates: ZoteroItemRaw[];
+  let total = 0;
+  const missing: string[] = [];
+  const notes: string[] = [];
+  let mayBeIncomplete = false;
+  if (keys.length > 0) {
+    const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: keys.join(","), limit: 50 } });
+    const found = new Map((body as ZoteroItemRaw[]).map(i => [i.key, i]));
+    const files: ZoteroItemRaw[] = [];
+    for (const key of keys) {
+      const raw = found.get(key);
+      if (!raw) { missing.push(key); continue; }
+      if (raw.data.itemType === "attachment") files.push(raw);
+      else if (raw.data.itemType !== "note" && raw.data.itemType !== "annotation") files.push(...(await allChildren(lib, key)).filter(c => c.data.itemType === "attachment"));
+    }
+    candidates = [...new Map(files.map(f => [f.key, f])).values()];
+    if (candidates.length > MAX_FILES_FOR_KEYS) {
+      notes.push(`These items have ${candidates.length} files; only the first ${MAX_FILES_FOR_KEYS} were searched.`);
+      candidates = candidates.slice(0, MAX_FILES_FOR_KEYS);
+    }
+  } else {
+    const endpoint = input.collectionKey ? `/collections/${input.collectionKey}/items` : "/items";
+    const count = (res: Response, otherwise = 0): number => parseInt(res.headers.get("Total-Results") ?? String(otherwise), 10);
+    // One term over the whole library shows by its own count whether the index cut it short; otherwise each term is counted
+    const counted = terms.length > 1 || input.collectionKey ? said : [];
+    const [found, ...counts] = await Promise.all([
+      zoteroFetch(lib, endpoint, { query: { q: said.join(" "), qmode: "everything", itemType: "attachment", limit, start, sort: "dateModified", direction: "desc" } }),
+      ...counted.map(term => zoteroFetch(lib, "/items", { query: { q: term, qmode: "everything", itemType: "attachment", limit: 1 } })),
+    ]);
+    candidates = found.body as ZoteroItemRaw[];
+    total = count(found.res, candidates.length);
+    const cut = counted.length > 0 ? counted.filter((_, i) => count(counts[i].res) >= INDEX_GIVES_AT_MOST) : total >= INDEX_GIVES_AT_MOST ? said : [];
+    if (cut.length > 0) {
+      mayBeIncomplete = true;
+      notes.push(`Files may be missing from this answer: Zotero's index names at most ${INDEX_GIVES_AT_MOST} files for a term, and ${cut.join(", ")} ${cut.length === 1 ? "is" : "are each"} in at least that many. ` +
+        "A rarer word or a phrase in its place avoids this. To be sure of particular items, give them as itemKeys: their files are then read and searched directly.");
+    }
+  }
+
+  // Each file's text is read and searched; the pacer keeps the reading to four at a time
+  const read = await Promise.all(candidates.map(async (file) => {
+    const text = await indexedText(lib, file.key);
+    return { file, text, found: findPassages(text.content, terms, perFile) };
+  }));
+  // Kept to chosen items, a file counts only when every term is in it, as Zotero's index would have it
+  let matched = keys.length > 0 ? read.filter(r => r.found.termsFound === terms.length) : read;
+  if (keys.length > 0) {
+    total = matched.length;
+    matched = matched.slice(start, start + limit);
+  }
+
+  const parents = [...new Set(matched.map(r => r.file.data.parentItem).filter((k): k is string => !!k))];
+  const parentOf = new Map<string, SimpleItem>();
+  for (const chunk of inBatches(parents)) {
+    const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: chunk.join(","), includeTrashed: 1, limit: 50 } });
+    for (const raw of body as ZoteroItemRaw[]) parentOf.set(raw.key, simplifyItem(raw));
+  }
+
+  const files: FileHit[] = [];
+  let size = 0;
+  let nextStart: number | undefined;
+  for (const [index, { file, text, found }] of matched.entries()) {
+    const cost = found.passages.reduce((n, p) => n + p.text.length, 0);
+    if (files.length > 0 && size + cost > MAX_PASSAGE_CHARS) { nextStart = start + index; break; }
+    size += cost;
+    const parent = file.data.parentItem ? parentOf.get(file.data.parentItem) : undefined;
+    const partly = text.totalPages !== undefined && text.indexedPages !== undefined && text.indexedPages < text.totalPages
+      ? `Zotero has indexed only the first ${text.indexedPages} of this file's ${text.totalPages} pages.`
+      : text.totalChars !== undefined && text.indexedChars !== undefined && text.indexedChars < text.totalChars
+        ? "Zotero has indexed only the first part of this file." : "";
+    const unplaced = found.passages.length === 0
+      ? (text.content ? "Zotero's index matched this file, but the words were not found in its text as written: they may be in the file's name, or split across lines." : "Zotero matched this file by its name or details; it has no indexed text.")
+      : found.termsFound < terms.length ? "Not every term was found in the text as written; the passages show those that were." : "";
+    files.push({
+      key: file.key,
+      ...(file.data.parentItem ? { parentItem: file.data.parentItem } : {}),
+      title: parent?.title ?? simplifyItem(file).title,
+      ...(parent?.creators.length ? { creators: parent.creators } : {}),
+      ...(parent?.year ? { year: parent.year } : {}),
+      ...(file.data.contentType ? { contentType: file.data.contentType } : {}),
+      matchCount: found.matchCount,
+      passages: found.passages,
+      link: openLink(lib, file.key),
+      ...([unplaced, partly].some(Boolean) ? { note: [unplaced, partly].filter(Boolean).join(" ") } : {}),
+    });
+  }
+  if (nextStart === undefined && start + matched.length < total) nextStart = start + matched.length;
+
+  if (missing.length > 0) notes.unshift(missing.length === keys.length ? "None of these items is in the library. Check the keys." : `Not in the library, and left out: ${missing.join(", ")}.`);
+  if (total === 0 && missing.length < Math.max(keys.length, 1)) {
+    notes.push(keys.length > 0 ? "None of these items' files has every term in its indexed text."
+      : `No file's indexed text has ${terms.length === 1 ? "this term" : "all of these terms"}. Only files Zotero has indexed and synced can be found. Use whole words: the start of a word is matched only sometimes.`);
+  }
+  if (nextStart !== undefined) notes.push(`There are more files: ask again with start ${nextStart}.`);
+  return {
+    ok: keys.length === 0 || missing.length < keys.length, terms: said, total, files,
+    ...(nextStart !== undefined ? { nextStart } : {}),
+    ...(mayBeIncomplete ? { mayBeIncomplete } : {}),
+    ...(missing.length > 0 ? { missing } : {}),
+    ...(notes.length > 0 ? { message: notes.join(" ") } : {}),
+  };
 }
 
 export async function createItems(
@@ -1354,7 +1556,7 @@ const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
 const READ_ONLY_TOOLS = new Set([
   "zotero_list_collections", "zotero_search", "zotero_get_item", "zotero_get_fulltext",
   "zotero_get_template", "zotero_list_libraries", "zotero_cite", "zotero_export", "zotero_list_tags", "zotero_list_changes", "zotero_status",
-  "zotero_get_notes",
+  "zotero_get_notes", "zotero_search_fulltext",
 ]);
 
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo"]);
@@ -1423,7 +1625,8 @@ export function createServer(): McpServer {
         "  zotero_list_tags         — the tags in use, most used first",
         "  zotero_get_item          — fetch a single item + children (notes, attachments)",
         "  zotero_get_notes         — an item's notes in full, and the highlights and comments made on its PDFs",
-        "  zotero_get_fulltext      — extracted PDF text for an attachment",
+        "  zotero_search_fulltext   — search inside the files, with the passages where the words occur",
+        "  zotero_get_fulltext      — extracted PDF text for an attachment, or a part of it",
         "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
         "  zotero_export            — the items as RIS, BibTeX, BibLaTeX, CSL JSON or CSV",
         "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
@@ -1491,7 +1694,7 @@ export function createServer(): McpServer {
     "Can be narrowed by item type and by tags, and put in order by date, title, creator and more.",
     {
       query:         z.string().optional().describe("Quick-search terms (matches across title, creators, tags, abstract when qmode=everything)"),
-      qmode:         z.enum(["titleCreatorYear", "everything"]).optional().describe("Search mode — 'everything' also searches tags and notes"),
+      qmode:         z.enum(["titleCreatorYear", "everything"]).optional().describe("Search mode — 'everything' (default) also searches tags, notes and the indexed text of an item's files; 'titleCreatorYear' only titles, creators and years"),
       itemType:      z.string().optional().describe("Filter to one item type, e.g. 'journalArticle', 'book', 'thesis'"),
       tag:           z.union([z.string(), z.array(z.string()).max(10)]).optional().describe("Filter by tag (exact name). A list means the item has all of them. Use zotero_list_tags to see the tags"),
       sort:          z.enum(SORT_KEYS).optional().describe("Order by: dateModified (default), dateAdded, title, creator, date (of publication), itemType, publicationTitle"),
@@ -1598,19 +1801,56 @@ export function createServer(): McpServer {
     },
   );
 
+  // ── search_fulltext ──────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_search_fulltext",
+    "Search Zotero full text",
+    "Search inside the files in the library (PDFs, web snapshots, EPUBs) and get the passages where the words occur, to quote or to check what a source says. " +
+    "Every term must be in the file. Terms are whole words, in any order, with capitals and accents ignored; put a phrase in \"quotes\" to keep its words together. " +
+    "It is a word search, not a search by meaning. Use whole words: the start of a word is matched only sometimes. " +
+    "Each file comes with the article or book it belongs to, how often the terms occur, and passages with the most different terms first. " +
+    "A passage has no page number: its `offset` is its place in the file's text, which zotero_get_fulltext takes to read more around it. " +
+    "Only files Zotero has indexed and synced are searched. To find items by their details as well, use zotero_search. " +
+    "Search the whole library, one collection (collectionKey), or chosen items (itemKeys). " +
+    "Zotero's index names at most 300 files for a term, so a search on a common word can leave files out, in a collection too; the answer then has `mayBeIncomplete` and says which term. " +
+    "A search kept to itemKeys reads those files directly and leaves none out: use it to be sure what particular sources say.",
+    {
+      query:           z.string().min(1).describe("Words and \"quoted phrases\", e.g. carbon \"soil organic matter\""),
+      itemKeys:        z.array(z.string()).min(1).max(25).optional().describe("Only the files of these items, or these files, up to 25. Not with collectionKey"),
+      collectionKey:   z.string().optional().describe("Only files of items in this collection"),
+      limit:           z.number().int().min(1).max(25).optional().default(10).describe("Files per call"),
+      start:           z.number().int().min(0).optional().default(0),
+      passagesPerFile: z.number().int().min(1).max(10).optional().default(3),
+      library:         LibrarySchema,
+    },
+    async ({ query, itemKeys, collectionKey, limit, start, passagesPerFile, library }) => {
+      try {
+        const result = await searchFullText(library, { query, itemKeys, collectionKey, limit, start, passagesPerFile });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
   // ── get_fulltext ─────────────────────────────────────────────────────────────
   addTool(
     server,
     "zotero_get_fulltext",
     "Read the text of a Zotero file",
-    "Get the extracted full text of a Zotero attachment (PDF). Returns empty string if the attachment isn't indexed.",
+    "Get the text Zotero has indexed for an attachment (a PDF, a web snapshot, an EPUB). Returns an empty string if the attachment isn't indexed. " +
+    "With no offset or maxChars the whole text is returned, which can be long. To read around a passage from zotero_search_fulltext, pass its `offset` " +
+    "(a little less, for what comes before) and maxChars; `nextOffset` in the answer is where the next part starts. The text has no page breaks.",
     {
-      itemKey: z.string().describe("Attachment item key"),
-      library: LibrarySchema,
+      itemKey:  z.string().describe("Attachment item key"),
+      offset:   z.number().int().min(0).optional().describe("Where to start, in characters from 0. Default: the beginning"),
+      maxChars: z.number().int().min(200).max(100_000).optional().describe("How many characters to return. Default: all of it, or 20,000 when offset is given"),
+      library:  LibrarySchema,
     },
-    async ({ itemKey, library }) => {
+    async ({ itemKey, offset, maxChars, library }) => {
       try {
-        const data = await getFullText(library, itemKey);
+        const data = await getFullText(library, itemKey, { offset, maxChars });
         return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: errMsg(e) }) }], isError: true };
