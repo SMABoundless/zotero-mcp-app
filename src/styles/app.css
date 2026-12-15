@@ -196,6 +196,10 @@ select.input { width: auto; max-width: 100%; }
 .annotation-text { color: var(--oa-text-strong); line-height: 1.375rem; white-space: pre-line; }
 .annotation-comment { color: var(--oa-text); line-height: 1.375rem; white-space: pre-line; }
 .annotation-text + .annotation-comment { margin-top: 4px; }
+.annotation-open { margin-top: 4px; }
+/* A button that shows something in the Zotero program, with what came of it beside it */
+.in-zotero { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; max-width: 100%; }
+.in-zotero-problem { flex-basis: 100%; margin: 2px 0 0; overflow-wrap: anywhere; }
 .plain-list li { padding: 2px 0; overflow-wrap: anywhere; }
 .back { margin-bottom: 10px; }
 

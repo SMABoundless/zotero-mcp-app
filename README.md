@@ -27,6 +27,10 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_remove_tags` — take tags off an item
 - `zotero_get_template` — the list of item types, or for one type the fields it takes with the names Zotero shows, the creator types it takes (the usual one first), and a blank item
 
+**In the Zotero program** (when the server runs on the same Mac as Zotero)
+- `zotero_select` — show an item, or a collection, in Zotero's window
+- `zotero_open` — open a PDF, EPUB or saved web page in Zotero's reader, at a page or at an annotation; an item opens its best file
+
 **Undo**
 - `zotero_list_changes` — the changes this app has made, newest first, with values before and after and the id that undoes each
 - `zotero_undo` — reverse a change: the most recent one still in effect, or one chosen by its id; see "Undo" below
@@ -207,6 +211,10 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > "What fields does a book section have, and who can be credited on a film?"
 > Claude calls `zotero_get_template`. With no type it lists the item types; with one it gives the fields, the creator types and a blank item. Nothing is read from your library.
 
+**See it in Zotero**
+> "Show me that article in Zotero." / "Open its PDF at page 12." / "Open the PDF where I highlighted the definition."
+> Claude calls `zotero_select` or `zotero_open`, and Zotero comes to the front with the item selected or the file open. In the view, an item has "Show in Zotero", a file has "Open in Zotero", and each annotation has "Open here in Zotero".
+
 **Annotate with notes/tags**
 > "On that last item, add a tag 'read-for-ch3' and a note with my key takeaways."
 
@@ -216,6 +224,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - Full-text search is a word search. Every word must be in the file, in any order, with capitals and accents ignored; it does not search by meaning. Use whole words: Zotero's index matches the start of a word only sometimes (`librar` found files with `library`, `libra` did not). Zotero's index says which files match, and the app reads each file's text to find where.
 - Zotero's index names at most 300 files for a word or phrase, however many have it, and a collection is searched from that same list. A search on a common word can therefore leave files out; the answer then has `mayBeIncomplete` and names the word. A search kept to chosen items (`itemKeys`, up to 25) does not use the index: the app reads those files and searches them itself, so it leaves none out.
 - A passage has no page number, because the text Zotero keeps has no page breaks: its `offset` is its place in that text. A file that Zotero matched by its name, or whose words are split across lines, is listed without passages and says why. A PDF with no text layer (a scan that was never run through OCR) cannot be found.
+- `zotero_select` and `zotero_open` change nothing in the library. They hand a `zotero://` link to the Zotero program with the Mac's `open` command, which works when a desktop app starts the server (`--stdio`) on a Mac that has Zotero; Zotero is started if it is not running. Run over HTTP, or on another system, the server opens nothing: the tools answer with the link instead, which does the same when followed on a computer with Zotero. Only links the app builds itself, from keys it has first looked up in the library, are opened. Zotero does not answer back, so the tools cannot confirm what its window shows, and an item that has not yet synced to that computer cannot be shown.
 - Annotations are read, never written. Drawings and image selections are listed without their picture. Each annotation and note carries a `zotero://` link that opens it in the Zotero program on a computer that has it. A page is given twice: `page` counts the file's pages from 1, and `pageLabel` is the number printed on the page.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
 - The app keeps to the pace Zotero asks of its clients: at most four requests at a time, and at most 50 items in one write. When Zotero asks it to wait (a `Backoff` header, or a `429` or `503` reply with `Retry-After`), it waits and sends the request again, up to three times and 20 seconds in all. If Zotero asks for longer than that, the tool stops and says how long to wait, and nothing more is sent until that time is up.
@@ -231,7 +240,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 168 tests; none of them contacts Zotero or a lookup service
+npm test                          # 180 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -251,6 +260,7 @@ zotero-mcp-app/
 ├── cite.ts              # takes apart the formatted references Zotero returns
 ├── edit.ts              # works out a change to an item before anything is sent
 ├── changes.ts           # the record of changes the app has made, and how each is reversed
+├── desktop.ts           # hands a zotero:// link to the Zotero program on this computer (macOS)
 ├── rate-limit.ts        # keeps every request to the pace Zotero asks for: four at a time, waiting when told to
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)

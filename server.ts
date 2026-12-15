@@ -13,7 +13,8 @@ import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, 
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
 import { fullTextLink, pmidFromExtra, type FullTextLink } from "./full-text.js";
-import { inReadingOrder, MAX_NOTE_CHARS, openLink, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
+import { isKey, type Opener } from "./desktop.js";
+import { annotationPage, collectionLink, inReadingOrder, MAX_NOTE_CHARS, openLink, selectLink, simplifyAnnotation, textSize, type Annotation, type Note, type RawAnnotation } from "./notes.js";
 import { findPassages, parseQuery, termText, type Passage } from "./passages.js";
 import { createPacer, inBatches } from "./rate-limit.js";
 
@@ -25,7 +26,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.14.0";
+export const APP_VERSION = "1.15.0";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -40,11 +41,14 @@ export const INSTRUCTIONS = [
     "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
     "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both. " +
     "To quote a source or check what it says, zotero_search_fulltext finds the passages inside the files; it matches words, not meaning.",
-  "Changing things: tools whose titles begin with Add, Update, Move, Remove or Undo change the library; the others only read. " +
+  "Changing things: tools whose titles begin with Add, Update, Move, Remove or Undo change the library; the others do not. " +
     "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
     "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.",
   "Undo: every change is recorded and answers with a changeId. zotero_undo reverses the latest change, or the one named; undoing an addition moves the item to Zotero's trash. " +
     "It covers changes made through this server, not changes made in Zotero itself.",
+  "In the Zotero program: zotero_select shows an item or a collection in Zotero's window and zotero_open opens a file in its reader, at a page or an annotation. " +
+    "They work when this server runs on the same computer as Zotero; otherwise they answer with a zotero:// link to give the user. " +
+    "Notes, annotations and full-text results carry such links too. Use these tools when the user asks to see something in Zotero, not as a side effect of reading.",
   "Formatting: use zotero_cite for references and bibliographies and zotero_export for RIS or BibTeX. Do not write them yourself.",
   "When a tool fails: if the answer says Zotero asked the app to wait, tell the user how long and do not try again sooner. For anything else, call zotero_status, which checks the key, the libraries and the change log.",
 ].join("\n\n");
@@ -1106,6 +1110,121 @@ export async function getItemTemplate(itemType: string): Promise<Record<string, 
   return await res.json() as Record<string, unknown>;
 }
 
+// ── Showing things in the Zotero program ──────────────────────────────────────
+
+export interface ShownResult {
+  ok: boolean;
+  /** True when the link was handed to the Zotero program on this computer */
+  opened: boolean;
+  /** The link that shows the same thing when followed on a computer with Zotero */
+  link?: string;
+  /** What the link shows: an item, a file or a collection */
+  key?: string;
+  title?: string;
+  page?: number;
+  message: string;
+}
+
+const NOT_HERE = "This server is not running where it can reach the Zotero program: that needs a desktop app to start it on a Mac that has Zotero.";
+
+/** One item by its key, or nothing when the library has none by that key. */
+async function oneItem(lib: LibrarySpec, key: string): Promise<ZoteroItemRaw | undefined> {
+  if (!isKey(key)) return undefined;
+  try {
+    return (await zoteroFetch(lib, `/items/${key}`)).body as ZoteroItemRaw;
+  } catch (e) {
+    if (String(e).includes("404")) return undefined;
+    throw e;
+  }
+}
+
+/** Hands a link to Zotero, or, where that cannot be done, gives the link back to be followed by hand. */
+async function handToZotero(open: Opener | undefined, focus: boolean, shown: { link: string; key: string; title: string; page?: number }, done: string): Promise<ShownResult> {
+  if (!open) return { ok: false, opened: false, ...shown, message: `${NOT_HERE} The user can follow this link themselves on a computer with Zotero: ${shown.link}` };
+  try {
+    await open(shown.link, { focus });
+  } catch (e) {
+    return { ok: false, opened: false, ...shown, message: `This computer could not open the link (${errMsg(e).slice(0, 200)}). Check that Zotero is installed. The link is ${shown.link}` };
+  }
+  return { ok: true, opened: true, ...shown, message: `${done} Zotero does not answer back, so this app cannot see the result: if nothing changed, check that Zotero has synced.` };
+}
+
+/** Selects an item, or shows a collection, in the Zotero program's window. Changes nothing in the library. */
+export async function showInZotero(libInput: LibraryInput | undefined, input: { itemKey?: string; collectionKey?: string; focus?: boolean }, open?: Opener): Promise<ShownResult> {
+  const itemKey = input.itemKey?.trim() ?? "";
+  const collectionKey = input.collectionKey?.trim() ?? "";
+  if (!itemKey === !collectionKey) return { ok: false, opened: false, message: "Give itemKey to show an item, or collectionKey to show a collection: one of them." };
+  const lib = resolveLibrary(libInput);
+  const focus = input.focus ?? true;
+  if (collectionKey) {
+    let name: string;
+    try {
+      if (!isKey(collectionKey)) throw new Error("404");
+      name = ((await zoteroFetch(lib, `/collections/${collectionKey}`)).body as ZoteroCollection).data.name;
+    } catch (e) {
+      if (String(e).includes("404")) return { ok: false, opened: false, message: `No collection has the key ${collectionKey} in this library. zotero_list_collections gives the keys.` };
+      throw e;
+    }
+    return handToZotero(open, focus, { link: collectionLink(lib, collectionKey), key: collectionKey, title: name }, `Asked Zotero to show the collection ${named(name)}.`);
+  }
+  const raw = await oneItem(lib, itemKey);
+  if (!raw) return { ok: false, opened: false, message: `No item has the key ${itemKey} in this library.` };
+  if (raw.data.itemType === "annotation") return { ok: false, opened: false, message: "An annotation is shown in its file, not in the list of items: use zotero_open with this key as annotationKey." };
+  const title = simplifyItem(raw).title;
+  return handToZotero(open, focus, { link: selectLink(lib, itemKey), key: itemKey, title }, `Asked Zotero to select ${named(title)}.`);
+}
+
+/** How good a file is to open for its item: a PDF first, then an EPUB, then a saved web page; 0 for what Zotero's reader does not open */
+function readable(file: ZoteroItemRaw): number {
+  if (file.data.itemType !== "attachment" || file.data.linkMode === "linked_url") return 0;
+  return { "application/pdf": 3, "application/epub+zip": 2, "text/html": 1 }[String(file.data.contentType ?? "")] ?? 0;
+}
+
+/**
+ * Opens a file in the Zotero program's reader: a file by its own key, an
+ * item's best file, or the file an annotation is on, at the annotation.
+ * A note is selected in the window instead. Changes nothing in the library.
+ */
+export async function openInZotero(libInput: LibraryInput | undefined, input: { itemKey: string; page?: number; annotationKey?: string; focus?: boolean }, open?: Opener): Promise<ShownResult> {
+  const lib = resolveLibrary(libInput);
+  const focus = input.focus ?? true;
+  const itemKey = input.itemKey.trim();
+  const fail = (message: string): ShownResult => ({ ok: false, opened: false, message });
+  if (input.page !== undefined && input.annotationKey) return fail("Give page or annotationKey, not both: an annotation is on a page of its own.");
+  const raw = await oneItem(lib, itemKey);
+  if (!raw) return fail(`No item has the key ${itemKey} in this library.`);
+
+  // An annotation, named either way, leads to its file
+  const annotationKey = raw.data.itemType === "annotation" ? itemKey : input.annotationKey?.trim();
+  let file: ZoteroItemRaw | undefined;
+  let at: { page?: number; annotation?: string } = input.page ? { page: input.page } : {};
+  if (annotationKey) {
+    const mark = annotationKey === itemKey ? raw : await oneItem(lib, annotationKey);
+    if (!mark || mark.data.itemType !== "annotation" || !mark.data.parentItem) return fail(`No annotation has the key ${annotationKey} in this library. zotero_get_notes gives the keys.`);
+    file = raw.key === mark.data.parentItem ? raw : await oneItem(lib, mark.data.parentItem);
+    if (!file) return fail("The file this annotation is on is not in the library.");
+    if (![annotationKey, file.key, file.data.parentItem].includes(itemKey)) return fail(`The annotation ${annotationKey} is not on a file of the item ${itemKey}.`);
+    at = { page: annotationPage((mark.data as { annotationPosition?: string }).annotationPosition), annotation: annotationKey };
+  } else if (raw.data.itemType === "note") {
+    const shown = await showInZotero(libInput, { itemKey, focus }, open);
+    return shown.ok ? { ...shown, message: `A note is not opened on its own, so it was selected in Zotero's window instead. ${shown.message}` } : shown;
+  } else if (raw.data.itemType === "attachment") {
+    file = raw;
+  } else {
+    file = (await allChildren(lib, itemKey)).filter(c => readable(c) > 0).sort((a, b) => readable(b) - readable(a))[0];
+    if (!file) return fail("This item has no PDF, EPUB or saved web page to open. zotero_select shows the item itself.");
+  }
+
+  if (readable(file) === 0) return fail(file.data.linkMode === "linked_url" ? "This attachment is a link to a web page, not a file, so Zotero's reader cannot open it." : "Zotero's reader opens PDFs, EPUBs and saved web pages; this file is none of those.");
+  const notes: string[] = [];
+  if (at.page && !at.annotation && file.data.contentType !== "application/pdf") { at = {}; notes.push("Only a PDF can be opened at a page, so the file was opened where it was last read."); }
+  const parent = file.data.parentItem && file.data.parentItem !== raw.key ? await oneItem(lib, file.data.parentItem) : file.data.parentItem ? raw : undefined;
+  const title = simplifyItem(parent ?? file).title;
+  const where = at.annotation ? `, at the annotation${at.page ? ` on page ${at.page}` : ""}` : at.page ? `, at page ${at.page}` : "";
+  const result = await handToZotero(open, focus, { link: openLink(lib, file.key, at), key: file.key, title, ...(at.page ? { page: at.page } : {}) }, `Asked Zotero to open the file of ${named(title)}${where}.`);
+  return notes.length > 0 ? { ...result, message: `${result.message} ${notes.join(" ")}` } : result;
+}
+
 // ── Item types and their fields ───────────────────────────────────────────────
 
 /** Zotero's own account of its item types: public, the same for every library, and asked for without the key. */
@@ -1630,15 +1749,22 @@ const READ_ONLY_TOOLS = new Set([
 
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo"]);
 
+// Tools that change nothing in the library but do something on the user's screen: they show an
+// item or open a file in the Zotero program. They are not marked as only reading, so that a host
+// asks before the first one, and showing the same thing twice is the same as showing it once.
+const SHOWING_TOOLS = new Set(["zotero_select", "zotero_open"]);
+
 /** How a title begins: one of these for a tool that only reads, */
 export const READING_VERBS = ["Check", "Export", "Format", "Get", "List", "Read", "Search", "View"];
-/** and one of these for a tool that changes the library. */
+/** one of these for a tool that changes the library, */
 export const WRITING_VERBS = ["Add", "Move", "Remove", "Undo", "Update"];
+/** and one of these for a tool that shows something in the Zotero program. */
+export const SHOWING_VERBS = ["Open", "Show"];
 
 /**
  * Registers a tool from its fields, and tells the host whether it reads or writes.
  * The title is what a person sees when asked to approve the call, so it starts with
- * a verb that says which: see READING_VERBS and WRITING_VERBS.
+ * a verb that says which: see READING_VERBS, WRITING_VERBS and SHOWING_VERBS.
  */
 function addTool<Shape extends z.ZodRawShape>(
   server: McpServer,
@@ -1656,7 +1782,7 @@ function addTool<Shape extends z.ZodRawShape>(
       description,
       inputSchema: z.object(shape),
       // Every tool talks to zotero.org; a tool that alters what is already there says so
-      annotations: { readOnlyHint: readOnly, destructiveHint: CHANGING_TOOLS.has(name), idempotentHint: readOnly, openWorldHint: true },
+      annotations: { readOnlyHint: readOnly, destructiveHint: CHANGING_TOOLS.has(name), idempotentHint: readOnly || SHOWING_TOOLS.has(name), openWorldHint: true },
     },
     (args) => handler(args as z.infer<z.ZodObject<Shape>>),
   );
@@ -1664,7 +1790,12 @@ function addTool<Shape extends z.ZodRawShape>(
 
 // ── Server factory ────────────────────────────────────────────────────────────
 
-export function createServer(): McpServer {
+/**
+ * `open` hands a zotero:// link to the Zotero program on this computer. It is
+ * given only when the server runs where Zotero does (see main.ts); without
+ * it, the tools that show things in Zotero answer with the link instead.
+ */
+export function createServer(options: { open?: Opener } = {}): McpServer {
   const server = new McpServer({ name: APP_NAME, version: APP_VERSION }, { instructions: INSTRUCTIONS });
 
   // ── Trigger tool — opens the UI ──────────────────────────────────────────────
@@ -1696,6 +1827,8 @@ export function createServer(): McpServer {
         "  zotero_get_notes         — an item's notes in full, and the highlights and comments made on its PDFs",
         "  zotero_search_fulltext   — search inside the files, with the passages where the words occur",
         "  zotero_get_fulltext      — extracted PDF text for an attachment, or a part of it",
+        "  zotero_select            — show an item or a collection in the Zotero program on this computer",
+        "  zotero_open              — open a file in the Zotero program, at a page or an annotation",
         "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
         "  zotero_export            — the items as RIS, BibTeX, BibLaTeX, CSL JSON or CSV",
         "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
@@ -1829,9 +1962,11 @@ export function createServer(): McpServer {
         const notes = (children ?? [])
           .filter(c => c.itemType === "note")
           .map(c => ({ key: c.key, snippet: c.title, text: noteText(noteHtml.get(c.key) ?? ""), tags: c.tags }));
+        // `opens` says whether Zotero's reader opens the file (a PDF, an EPUB or a saved web page), so zotero_open can be offered for it
+        const opens = new Set((childrenRaw ?? []).filter(c => readable(c) > 0).map(c => c.key));
         const attachments = (children ?? [])
           .filter(c => c.itemType === "attachment")
-          .map(c => ({ key: c.key, title: c.title, url: c.url, tags: c.tags, annotations: c.numChildren }));
+          .map(c => ({ key: c.key, title: c.title, url: c.url, tags: c.tags, annotations: c.numChildren, opens: opens.has(c.key) }));
         return { content: [{ type: "text" as const, text: JSON.stringify({
           item,
           notes,
@@ -2204,6 +2339,58 @@ export function createServer(): McpServer {
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── select, open: in the Zotero program ──────────────────────────────────────
+  const ZOTERO_PROGRAM =
+    "It changes nothing in the library. It works when this server runs on the same Mac as Zotero, which it does when a desktop app starts it; " +
+    "Zotero is started if it is not running. Elsewhere the answer has `opened: false` and a `link` to give the user, which does the same when they follow it. " +
+    "Zotero does not answer back, so the tool cannot confirm what the window shows. The item must have synced to that computer.";
+
+  addTool(
+    server,
+    "zotero_select",
+    "Show an item in Zotero",
+    "Show an item in the Zotero program's window by selecting it in the list of items, or show a collection. Use it when the user wants to see or work on something in Zotero itself. " +
+    "Give itemKey (an item, a note or a file) or collectionKey. " + ZOTERO_PROGRAM,
+    {
+      itemKey:       z.string().optional().describe("The item to select. Not with collectionKey"),
+      collectionKey: z.string().optional().describe("The collection to show. Not with itemKey"),
+      focus:         z.boolean().optional().default(true).describe("Bring Zotero to the front. False leaves it behind the other windows"),
+      library:       LibrarySchema,
+    },
+    async ({ itemKey, collectionKey, focus, library }) => {
+      try {
+        const result = await showInZotero(library, { itemKey, collectionKey, focus }, options.open);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, opened: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  addTool(
+    server,
+    "zotero_open",
+    "Open a file in Zotero",
+    "Open a PDF, EPUB or saved web page in the Zotero program's reader. itemKey is the file, or the item it belongs to (its PDF is opened, or else its EPUB or saved page), or an annotation. " +
+    "`page` opens a PDF at that page, counted from 1 (the `page` of an annotation, not its printed `pageLabel`). `annotationKey` opens the file at that annotation: zotero_get_notes gives the keys. " +
+    "A note is selected in the window instead. " + ZOTERO_PROGRAM,
+    {
+      itemKey:       z.string().describe("A file, the item it belongs to, or an annotation"),
+      page:          z.number().int().min(1).optional().describe("The page of a PDF to open at, counted from 1. Not with annotationKey"),
+      annotationKey: z.string().optional().describe("An annotation on the file, to open the file there"),
+      focus:         z.boolean().optional().default(true).describe("Bring Zotero to the front. False leaves it behind the other windows"),
+      library:       LibrarySchema,
+    },
+    async ({ itemKey, page, annotationKey, focus, library }) => {
+      try {
+        const result = await openInZotero(library, { itemKey, page, annotationKey, focus }, options.open);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, opened: false, error: errMsg(e) }) }], isError: true };
       }
     },
   );
