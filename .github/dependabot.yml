@@ -3,12 +3,19 @@
 # updates arrive separately: the MCP SDK and ext-apps majors in particular
 # need a test in Claude Desktop before merging, because the automated checks
 # cannot exercise the sandboxed frame the view runs in.
+#
+# @types/node gets no major updates: its major version should match the Node
+# this app runs on (24), not the newest Node. Raise it by hand when the app
+# moves to a newer Node.
 version: 2
 updates:
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: ["minor", "patch"]
