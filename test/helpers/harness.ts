@@ -8,7 +8,7 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createServer } from "../../server.js";
+import { createServer, zoteroPacer } from "../../server.js";
 
 export interface Call {
   method: string;
@@ -74,6 +74,8 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
     });
   }) as typeof fetch;
 
+  // A wait one test's replies asked for must not hold up the next test
+  zoteroPacer.reset();
   const server = createServer();
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();

@@ -196,6 +196,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 
 - Full-text endpoints only return content if Zotero has run its indexer on the attachment — that happens automatically in the Zotero desktop/web clients.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
+- The app keeps to the pace Zotero asks of its clients: at most four requests at a time, and at most 50 items in one write. When Zotero asks it to wait (a `Backoff` header, or a `429` or `503` reply with `Retry-After`), it waits and sends the request again, up to three times and 20 seconds in all. If Zotero asks for longer than that, the tool stops and says how long to wait, and nothing more is sent until that time is up.
 - Attachments are excluded from search results by default; pass `includeAttachments: true` (via the tool) or `itemType: "attachment"` if you need them.
 
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
@@ -205,7 +206,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 118 tests; none of them contacts Zotero or a lookup service
+npm test                          # 129 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
@@ -225,6 +226,7 @@ zotero-mcp-app/
 ├── cite.ts              # takes apart the formatted references Zotero returns
 ├── edit.ts              # works out a change to an item before anything is sent
 ├── changes.ts           # the record of changes the app has made, and how each is reversed
+├── rate-limit.ts        # keeps every request to the pace Zotero asks for: four at a time, waiting when told to
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
