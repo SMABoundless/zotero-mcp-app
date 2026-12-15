@@ -88,10 +88,19 @@ const HOST = `
       return {
         item,
         notes: [{ key: "N1", snippet: "A made-up note", text: "A made-up note.\\nIts second line shows that lines are kept.", tags: [] }],
-        attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [] }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [] }],
+        attachments: [{ key: "A1", title: "Full text PDF", url: "", tags: [], annotations: 4 }, { key: "A2", title: "Publisher page", url: "https://example.org/page", tags: [], annotations: 0 }],
         raw: rawOf(item),
       };
     },
+    zotero_get_notes: () => ({
+      ok: true, notes: [],
+      annotations: [
+        { key: "AN1", parentItem: "A1", annotationType: "highlight", annotationText: "A made-up sentence that the reader marked in yellow.", annotationColor: "#ffd400", colorName: "yellow", page: 1, pageLabel: "117", tags: [], link: "" },
+        { key: "AN2", parentItem: "A1", annotationType: "underline", annotationText: "An underlined phrase", annotationComment: "The reader's own comment on it.", annotationColor: "#ff6666", colorName: "red", page: 2, pageLabel: "118", tags: [], link: "" },
+        { key: "AN3", parentItem: "A1", annotationType: "note", annotationComment: "A comment pinned to the page, with no text marked.", annotationColor: "#2ea8e5", colorName: "blue", page: 2, pageLabel: "118", tags: [], link: "" },
+        { key: "AN4", parentItem: "A1", annotationType: "ink", annotationColor: "#5fb236", colorName: "green", page: 5, tags: [], link: "" },
+      ],
+    }),
     // Changes are kept in the page's made-up data, so they can be seen; "stale" in a title stands in for an item changed elsewhere
     zotero_update_item: (a) => {
       const item = DATA.items.find((i) => i.key === a.itemKey);

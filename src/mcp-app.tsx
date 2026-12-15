@@ -14,7 +14,7 @@ import {
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.11.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.12.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -52,9 +52,20 @@ interface SearchResult {
 interface ItemDetail {
   item: SimpleItem;
   notes: Array<{ key: string; snippet: string; text?: string; tags: string[] }>;
-  attachments: Array<{ key: string; title: string; url: string; tags: string[] }>;
+  attachments: Array<{ key: string; title: string; url: string; tags: string[]; /** How many reader annotations the file has */ annotations?: number }>;
   /** Every field of the item as Zotero stores it, for editing */
   raw?: Record<string, unknown>;
+}
+
+interface Annotation {
+  key: string;
+  annotationType: string;
+  annotationText?: string;
+  annotationComment?: string;
+  annotationColor?: string;
+  colorName?: string;
+  page?: number;
+  pageLabel?: string;
 }
 
 interface UpdateResult {
@@ -868,6 +879,7 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
                 <li key={a.key}>
                   {a.url && isWebUrl(a.url) ? <a href={a.url}>{a.title}</a> : a.title}{" "}
                   <span className="meta">key <code>{a.key}</code></span>
+                  {(a.annotations ?? 0) > 0 && <Annotations attachmentKey={a.key} count={a.annotations ?? 0} library={library} />}
                 </li>
               ))}
             </ul>
@@ -877,6 +889,54 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
         {status && <div className={status.ok ? "success" : "error"} role={status.ok ? "status" : "alert"}>{status.text}</div>}
       </div>
     </article>
+  );
+}
+
+// ── The highlights and comments made on a file ───────────────────────────────
+
+/** What kind of mark an annotation is, as a reader would call it */
+const ANNOTATION_KINDS: Record<string, string> = { highlight: "Highlight", underline: "Underline", note: "Comment", text: "Text", image: "Image", ink: "Drawing" };
+
+function Annotations({ attachmentKey, count, library }: { attachmentKey: string; count: number; library: string }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState<Annotation[] | null>(null);
+  const [error, setError] = useState("");
+  const label = count === 1 ? "1 annotation" : `${count} annotations`;
+
+  const toggle = async () => {
+    if (open) { setOpen(false); return; }
+    setOpen(true);
+    if (list) return;
+    setError("");
+    try {
+      const r = await callTool<{ annotations: Annotation[] }>("zotero_get_notes", { itemKeys: [attachmentKey], library });
+      setList(r.annotations);
+    } catch (e) {
+      setError(`The annotations could not be read. ${message(e)}`);
+    }
+  };
+
+  return (
+    <div className="annotations">
+      <button type="button" className="button is-quiet" aria-expanded={open} onClick={toggle}>{open ? `Hide ${label}` : `Show ${label}`}</button>
+      {open && error && <div className="error" role="alert">{error}</div>}
+      {open && !error && !list && <div className="meta" role="status">Reading the annotations…</div>}
+      {open && list && list.length === 0 && <div className="meta">This file has no annotations now.</div>}
+      {open && list && list.length > 0 && (
+        <ul className="plain-list">
+          {list.map((a) => (
+            <li key={a.key} className="annotation" style={a.annotationColor ? { borderLeftColor: a.annotationColor } : undefined}>
+              <div className="meta">
+                {[ANNOTATION_KINDS[a.annotationType] ?? a.annotationType, a.colorName, a.pageLabel ? `page ${a.pageLabel}` : a.page ? `page ${a.page}` : ""].filter(Boolean).join(" · ")}
+              </div>
+              {a.annotationText && <div className="annotation-text">“{a.annotationText}”</div>}
+              {a.annotationComment && <div className="annotation-comment">{a.annotationComment}</div>}
+              {!a.annotationText && !a.annotationComment && <div className="meta">No text: open the file in Zotero to see it.</div>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
