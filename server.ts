@@ -28,36 +28,29 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.22.0";
+export const APP_VERSION = "1.22.1";
 
-// What the server says about changing things, which depends on its settings (write-limits.ts)
+// What the server says about changing things, which depends on its settings (write-limits.ts).
+// Each part is the rule only: what a tool covers, and what to do when one is refused, is in
+// the tools' own descriptions and answers.
 const CHANGING_THINGS =
-  "Changing things: tools whose titles begin with Add, Update, Move, Remove, Rename, Restore or Undo change the library; the others do not. " +
+  "Changing things: tools whose titles begin with Add, Update, Move, Remove, Rename, Restore or Undo change the library. " +
     "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
-    "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.";
+    "Nothing is ever deleted for good: removals go to Zotero's trash, which this server cannot empty, and zotero_undo reverses a change made through this server.";
 // Adding is on from the start; changing and removing wait for the user's switch in the view
 const SWITCHED_OFF =
-  "What is switched on: adding is allowed from the start: new items, notes, tags and collections, putting items into collections, adding to the end of a note, and restoring from the trash. " +
-    "Changing or removing what is already there is switched off in every library until the user switches it on for that library in the Zotero view (zotero_view shows the switches): " +
-    "that covers zotero_update_item, zotero_update_collection, zotero_rename_tags, zotero_remove_tags, zotero_delete_tags, zotero_trash, taking items out of a collection, and replacing a note. " +
-    "You cannot switch it on yourself. When a tool answers that it is switched off, tell the user, and offer to show the view so they can switch it on. " +
-    "The switches go back to this when the server starts again. zotero_undo works either way.";
+  "What is switched on: adding is allowed from the start. Changing or removing what is there is off in each library until the user switches it on in the Zotero view (zotero_view). " +
+    "You cannot switch it on yourself. When a tool answers that it is switched off, tell the user, and offer to show the view so they can switch it on. zotero_undo works either way.";
 const SWITCHED_ON =
-  "What is switched on: adding, changing and removing are all allowed from the start. The user can switch adding, or changing and removing, off for a library in the Zotero view (zotero_view shows the switches). " +
+  "What is switched on: adding, changing and removing are all allowed from the start. The user can switch either off for a library in the Zotero view (zotero_view). " +
     "You cannot switch them yourself. When a tool answers that it is switched off, tell the user.";
-const SOME_LIBRARIES =
-  " Only some libraries may be changed through this server at all: zotero_status says which. A writing tool refuses the others, and only the user can allow them, in the server's settings (ZOTERO_WRITE_LIBRARIES).";
-const THE_TRASH =
-  "The trash: zotero_trash moves items and collections to Zotero's trash and zotero_restore_from_trash brings them back. " +
-    "This server cannot empty the trash, but Zotero itself removes what has been there longer than its setting allows (30 days unless the user changed it). " +
-    "zotero_search and zotero_list_collections take inTrash to list what is there.";
-const UNDO =
-  "Undo: every change is recorded and answers with a changeId. zotero_undo reverses the latest change, or the one named; undoing an addition moves the item to Zotero's trash. " +
-    "It covers changes made through this server, not changes made in Zotero itself.";
+const SOME_LIBRARIES = " Only some libraries may be changed through this server at all: zotero_status says which.";
 const READ_ONLY =
   "Changing things: this server is read only. It has no tools that change the library. If the user asks for a change, say so: " +
-    "they can make it in Zotero itself, or allow changes in the server's settings (ZOTERO_READ_ONLY). " +
-    "zotero_search and zotero_list_collections take inTrash to list what is in Zotero's trash.";
+    "they can make it in Zotero itself, or allow changes in the server's settings (ZOTERO_READ_ONLY).";
+
+/** Every form of the instructions stays under this many characters: a host may cut what is longer, and every conversation carries it */
+export const INSTRUCTIONS_LIMIT = 2000;
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
@@ -67,21 +60,18 @@ const READ_ONLY =
  */
 export function instructionsFor(limits: Pick<WriteLimits, "readOnly" | "libraries" | "changesAtStart">): string {
   return [
-    "Zotero is the user's reference manager: papers, books and other sources, with notes, attachments, collections and tags. " +
-      "This server reaches it through the Zotero Web API, so it works whether or not the Zotero program is running, and it sees what has been synced to zotero.org.",
-    "Libraries: a tool that takes `library` works on the default library (the user's personal library, \"user\", unless the settings say otherwise) or on the group whose ID is given. " +
-      "zotero_status lists the libraries the API key can reach, the value to pass for each, and whether each can be changed.",
-    "Finding things: users often organise topics and projects with collections and tags. When exploring a topic, or when a search returns little, " +
-      "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
-      "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both. " +
-      "To quote a source or check what it says, zotero_search_fulltext finds the passages inside the files; it matches words, not meaning.",
-    ...(limits.readOnly ? [READ_ONLY] : [CHANGING_THINGS + (limits.libraries === "all" ? "" : SOME_LIBRARIES), limits.changesAtStart ? SWITCHED_ON : SWITCHED_OFF, THE_TRASH, UNDO]),
-    "In the Zotero program: zotero_select shows an item or a collection in Zotero's window and zotero_open opens a file in its reader, at a page or an annotation. " +
-      "They work when this server runs on the same computer as Zotero; otherwise they answer with a zotero:// link to give the user. " +
-      "Notes, annotations and full-text results carry such links too. Use these tools when the user asks to see something in Zotero, not as a side effect of reading.",
-    "Formatting: use zotero_cite for references and bibliographies and zotero_export for RIS or BibTeX. Do not write them yourself.",
-    "When a tool fails: if the answer says Zotero asked the app to wait, tell the user how long and do not try again sooner. For anything else, call zotero_status, which checks the key, the libraries and the change log.",
-  ].join("\n\n");
+    "Zotero is the user's reference manager. This server sees what has synced to zotero.org, whether or not Zotero is running.",
+    "Libraries: a tool that takes `library` works on the default library (the user's own, \"user\", unless the settings say otherwise) or on a group, by its ID. " +
+      "zotero_status lists the libraries and what may be done in each.",
+    "Finding things: users organise topics with collections and tags. When exploring a topic or finding little, " +
+      "filter zotero_search by what zotero_list_collections and zotero_list_tags show. The user's notes and PDF highlights: zotero_get_notes. " +
+      "Passages inside the files, to quote or check a source: zotero_search_fulltext.",
+    ...(limits.readOnly ? [READ_ONLY] : [CHANGING_THINGS + (limits.libraries === "all" ? "" : SOME_LIBRARIES), limits.changesAtStart ? SWITCHED_ON : SWITCHED_OFF]),
+    "In the Zotero program: zotero_select and zotero_open show an item, a collection or a file there. " +
+      "Use them when the user asks to see it in Zotero, not as a side effect of reading.",
+    "Formatting: zotero_cite for references and bibliographies, zotero_export for RIS or BibTeX. Do not write them yourself.",
+    "When a tool fails: if the answer says Zotero asked the app to wait, tell the user how long and do not try again sooner. Otherwise call zotero_status.",
+  ].join("\n");
 }
 
 /** The instructions of a server as it starts with nothing set: it may add to every library its key allows, and changing waits for the user */
