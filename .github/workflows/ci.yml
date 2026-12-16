@@ -31,7 +31,9 @@ jobs:
       # Contrast, helper, server, access and end-to-end tests. None contacts Zotero,
       # so no key is needed here.
       - run: npm test
-      # Type-checks the view and the server, then builds both
+      # Type-checks the view, the server, the tests and the scripts, then builds
+      # the view and the server. The tests run without being type-checked, so
+      # this is where a type error in one is caught.
       - run: npm run build
       # Builds the preview page from the built view
       - run: npm run preview
