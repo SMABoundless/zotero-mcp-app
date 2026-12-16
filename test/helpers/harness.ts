@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Opener } from "../../desktop.js";
-import { createServer, zoteroPacer } from "../../server.js";
+import { createServer, forgetSwitches, zoteroPacer } from "../../server.js";
 
 export interface Call {
   method: string;
@@ -39,7 +39,7 @@ export interface Harness {
   close: () => Promise<void>;
 }
 
-const SETTINGS = ["ZOTERO_API_KEY", "ZOTERO_USER_ID", "ZOTERO_GROUP_IDS", "ZOTERO_DEFAULT_LIBRARY", "ZOTERO_CHANGE_LOG"] as const;
+const SETTINGS = ["ZOTERO_API_KEY", "ZOTERO_USER_ID", "ZOTERO_GROUP_IDS", "ZOTERO_DEFAULT_LIBRARY", "ZOTERO_CHANGE_LOG", "ZOTERO_WRITE_LIBRARIES", "ZOTERO_READ_ONLY", "ZOTERO_ALLOW_CHANGES"] as const;
 
 /**
  * Starts a server and client with made-up settings, and `fetch` answering from `routes` (first match wins).
@@ -53,7 +53,8 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
   // Each server gets its own empty change log, so a test never writes to the app's real one
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zotero-changes-"));
   const changeLog = path.join(scratch, "changes.jsonl");
-  const settings = { ZOTERO_API_KEY: "test-key-not-real", ZOTERO_USER_ID: "111", ZOTERO_CHANGE_LOG: changeLog, ...env };
+  // Unless a test says otherwise, changing and removing start switched on, as they were before there were limits (write-limits.ts)
+  const settings = { ZOTERO_API_KEY: "test-key-not-real", ZOTERO_USER_ID: "111", ZOTERO_CHANGE_LOG: changeLog, ZOTERO_ALLOW_CHANGES: "1", ...env };
   for (const k of SETTINGS) {
     if (settings[k] === undefined) delete process.env[k];
     else process.env[k] = settings[k];
@@ -81,6 +82,8 @@ export async function startHarness(routes: Route[], env: Partial<Record<(typeof 
 
   // A wait one test's replies asked for must not hold up the next test
   zoteroPacer.reset();
+  // Nor may what one test switched carry over: each server starts as a restarted one does
+  forgetSwitches();
   const server = createServer({ open });
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();

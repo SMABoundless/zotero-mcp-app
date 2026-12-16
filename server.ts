@@ -18,6 +18,7 @@ import { annotationPage, appendToNote, collectionLink, embedded, inReadingOrder,
 import { findPassages, parseQuery, termText, type Passage } from "./passages.js";
 import { createPacer, inBatches, MAX_PER_WRITE } from "./rate-limit.js";
 import { candidate, findDuplicates, type Candidate, type DuplicateSet, type MatchedOn } from "./duplicates.js";
+import { switchesFor, withinLimits, writeLimits, type ChangeKind, type Switches, type WriteLimits } from "./write-limits.js";
 
 const DIST_DIR = import.meta.dirname.endsWith("dist")
   ? import.meta.dirname
@@ -27,35 +28,64 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.21.0";
+export const APP_VERSION = "1.22.0";
+
+// What the server says about changing things, which depends on its settings (write-limits.ts)
+const CHANGING_THINGS =
+  "Changing things: tools whose titles begin with Add, Update, Move, Remove, Rename, Restore or Undo change the library; the others do not. " +
+    "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
+    "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.";
+// Adding is on from the start; changing and removing wait for the user's switch in the view
+const SWITCHED_OFF =
+  "What is switched on: adding is allowed from the start: new items, notes, tags and collections, putting items into collections, adding to the end of a note, and restoring from the trash. " +
+    "Changing or removing what is already there is switched off in every library until the user switches it on for that library in the Zotero view (zotero_view shows the switches): " +
+    "that covers zotero_update_item, zotero_update_collection, zotero_rename_tags, zotero_remove_tags, zotero_delete_tags, zotero_trash, taking items out of a collection, and replacing a note. " +
+    "You cannot switch it on yourself. When a tool answers that it is switched off, tell the user, and offer to show the view so they can switch it on. " +
+    "The switches go back to this when the server starts again. zotero_undo works either way.";
+const SWITCHED_ON =
+  "What is switched on: adding, changing and removing are all allowed from the start. The user can switch adding, or changing and removing, off for a library in the Zotero view (zotero_view shows the switches). " +
+    "You cannot switch them yourself. When a tool answers that it is switched off, tell the user.";
+const SOME_LIBRARIES =
+  " Only some libraries may be changed through this server at all: zotero_status says which. A writing tool refuses the others, and only the user can allow them, in the server's settings (ZOTERO_WRITE_LIBRARIES).";
+const THE_TRASH =
+  "The trash: zotero_trash moves items and collections to Zotero's trash and zotero_restore_from_trash brings them back. " +
+    "This server cannot empty the trash, but Zotero itself removes what has been there longer than its setting allows (30 days unless the user changed it). " +
+    "zotero_search and zotero_list_collections take inTrash to list what is there.";
+const UNDO =
+  "Undo: every change is recorded and answers with a changeId. zotero_undo reverses the latest change, or the one named; undoing an addition moves the item to Zotero's trash. " +
+    "It covers changes made through this server, not changes made in Zotero itself.";
+const READ_ONLY =
+  "Changing things: this server is read only. It has no tools that change the library. If the user asks for a change, say so: " +
+    "they can make it in Zotero itself, or allow changes in the server's settings (ZOTERO_READ_ONLY). " +
+    "zotero_search and zotero_list_collections take inTrash to list what is in Zotero's trash.";
 
 /**
  * What holds for every tool, said once. A host gives this to the model when the
- * server connects, so it is not repeated in each tool's description.
+ * server connects, so it is not repeated in each tool's description. A server
+ * that is read only, or may change only some libraries, says so here, and so
+ * does one where changing and removing wait for the user's switch.
  */
-export const INSTRUCTIONS = [
-  "Zotero is the user's reference manager: papers, books and other sources, with notes, attachments, collections and tags. " +
-    "This server reaches it through the Zotero Web API, so it works whether or not the Zotero program is running, and it sees what has been synced to zotero.org.",
-  "Libraries: a tool that takes `library` works on the default library (the user's personal library, \"user\", unless the settings say otherwise) or on the group whose ID is given. " +
-    "zotero_status lists the libraries the API key can reach, the value to pass for each, and whether each can be changed.",
-  "Finding things: users often organise topics and projects with collections and tags. When exploring a topic, or when a search returns little, " +
-    "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
-    "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both. " +
-    "To quote a source or check what it says, zotero_search_fulltext finds the passages inside the files; it matches words, not meaning.",
-  "Changing things: tools whose titles begin with Add, Update, Move, Remove, Rename, Restore or Undo change the library; the others do not. " +
-    "Before one overwrites or removes something, say what will change and get the user's go-ahead, unless they asked for exactly that change. " +
-    "A change is refused if the item was edited somewhere else after it was read: read it again and repeat. Nothing is ever deleted for good.",
-  "The trash: zotero_trash moves items and collections to Zotero's trash and zotero_restore_from_trash brings them back. " +
-    "This server cannot empty the trash, but Zotero itself removes what has been there longer than its setting allows (30 days unless the user changed it). " +
-    "zotero_search and zotero_list_collections take inTrash to list what is there.",
-  "Undo: every change is recorded and answers with a changeId. zotero_undo reverses the latest change, or the one named; undoing an addition moves the item to Zotero's trash. " +
-    "It covers changes made through this server, not changes made in Zotero itself.",
-  "In the Zotero program: zotero_select shows an item or a collection in Zotero's window and zotero_open opens a file in its reader, at a page or an annotation. " +
-    "They work when this server runs on the same computer as Zotero; otherwise they answer with a zotero:// link to give the user. " +
-    "Notes, annotations and full-text results carry such links too. Use these tools when the user asks to see something in Zotero, not as a side effect of reading.",
-  "Formatting: use zotero_cite for references and bibliographies and zotero_export for RIS or BibTeX. Do not write them yourself.",
-  "When a tool fails: if the answer says Zotero asked the app to wait, tell the user how long and do not try again sooner. For anything else, call zotero_status, which checks the key, the libraries and the change log.",
-].join("\n\n");
+export function instructionsFor(limits: Pick<WriteLimits, "readOnly" | "libraries" | "changesAtStart">): string {
+  return [
+    "Zotero is the user's reference manager: papers, books and other sources, with notes, attachments, collections and tags. " +
+      "This server reaches it through the Zotero Web API, so it works whether or not the Zotero program is running, and it sees what has been synced to zotero.org.",
+    "Libraries: a tool that takes `library` works on the default library (the user's personal library, \"user\", unless the settings say otherwise) or on the group whose ID is given. " +
+      "zotero_status lists the libraries the API key can reach, the value to pass for each, and whether each can be changed.",
+    "Finding things: users often organise topics and projects with collections and tags. When exploring a topic, or when a search returns little, " +
+      "look at zotero_list_collections and zotero_list_tags and filter zotero_search by them. Items, notes, attachments and collections are named by 8-character keys. " +
+      "The user's own reading is in their notes and in the highlights and comments on their PDFs: zotero_get_notes returns both. " +
+      "To quote a source or check what it says, zotero_search_fulltext finds the passages inside the files; it matches words, not meaning.",
+    ...(limits.readOnly ? [READ_ONLY] : [CHANGING_THINGS + (limits.libraries === "all" ? "" : SOME_LIBRARIES), limits.changesAtStart ? SWITCHED_ON : SWITCHED_OFF, THE_TRASH, UNDO]),
+    "In the Zotero program: zotero_select shows an item or a collection in Zotero's window and zotero_open opens a file in its reader, at a page or an annotation. " +
+      "They work when this server runs on the same computer as Zotero; otherwise they answer with a zotero:// link to give the user. " +
+      "Notes, annotations and full-text results carry such links too. Use these tools when the user asks to see something in Zotero, not as a side effect of reading.",
+    "Formatting: use zotero_cite for references and bibliographies and zotero_export for RIS or BibTeX. Do not write them yourself.",
+    "When a tool fails: if the answer says Zotero asked the app to wait, tell the user how long and do not try again sooner. For anything else, call zotero_status, which checks the key, the libraries and the change log.",
+  ].join("\n\n");
+}
+
+/** The instructions of a server as it starts with nothing set: it may add to every library its key allows, and changing waits for the user */
+export const INSTRUCTIONS = instructionsFor({ readOnly: false, libraries: "all", changesAtStart: false });
 
 /** Every request to Zotero goes through this, so the app keeps to the pace Zotero asks of its clients (rate-limit.ts) */
 export const zoteroPacer = createPacer();
@@ -107,10 +137,24 @@ async function learnGroupName(id: string): Promise<void> {
   }
 }
 
-export async function listLibraries(): Promise<Array<{ type: "user" | "group"; id: string; label: string }>> {
+/** A library as the view lists it: its name, and what may be done in it now */
+export interface ListedLibrary extends Switches {
+  type: "user" | "group";
+  id: string;
+  label: string;
+  /** False when the server's settings do not let the app change this library at all, so it has no switches */
+  withinLimits: boolean;
+}
+
+/** The libraries named in the settings, by name, each with what the settings and the user's switches allow in it now. */
+export async function listLibraries(): Promise<ListedLibrary[]> {
   const libs = listConfiguredLibraries();
   await Promise.all(libs.filter(l => l.type === "group").map(l => learnGroupName(l.id)));
-  return libs.map(l => (l.type === "group" && groupNames.has(l.id) ? { ...l, label: groupNames.get(l.id)! } : l));
+  const limits = currentWriteLimits();
+  return libs.map(l => {
+    const id = l.type === "user" ? "user" : l.id;
+    return { ...l, label: l.type === "group" && groupNames.has(l.id) ? groupNames.get(l.id)! : l.label, withinLimits: withinLimits(limits, id), ...switchesNow(id, limits) };
+  });
 }
 
 /** The library the view opens first: "user", or a group's ID. */
@@ -125,6 +169,127 @@ export function defaultLibraryId(): string {
 
 export type LibraryInput = "user" | string; // "user" or group ID
 interface LibrarySpec { type: "user" | "group"; id: string; }
+
+// ── What the app may change ───────────────────────────────────────────────────
+//
+// The key decides what Zotero allows. Within that (write-limits.ts): adding is on
+// when the server starts and changing or removing is off, the user switches either
+// for a library in the view, and the settings can leave libraries out or make the
+// whole server read only.
+
+// True when the server accepts requests from other computers (main.ts). There it is read only unless told otherwise.
+let openToOtherComputers = false;
+export function setOpenToOtherComputers(open: boolean): void {
+  openToOtherComputers = open;
+}
+
+/** The limits on what the app may change, as the settings stand now. */
+export const currentWriteLimits = (): WriteLimits => writeLimits(process.env, { hosted: openToOtherComputers });
+
+// What the user has switched in the view, by library ("user" or a group's number). It is kept
+// only in memory, so everything goes back to how the server starts when it starts again.
+const switched = new Map<string, Partial<Switches>>();
+
+/** What may be done in a library now */
+export const switchesNow = (library: string, limits: WriteLimits = currentWriteLimits()): Switches => switchesFor(limits, library, switched.get(library));
+
+/** Forgets what the user switched, as a restart does. For tests. */
+export function forgetSwitches(): void {
+  switched.clear();
+}
+
+const libraryId = (lib: LibrarySpec): string => (lib.type === "user" ? "user" : lib.id);
+/** A library as a person would name it. A group whose name has not been read yet is named by its number. */
+const libraryLabel = (id: string): string => (id === "user" ? "“My Library”" : groupNames.has(id) ? `“${groupNames.get(id)}” (group ${id})` : `group ${id}`);
+
+export interface SwitchResult extends Partial<Switches> {
+  ok: boolean;
+  message: string;
+  library?: string;
+}
+
+/**
+ * Switches adding, or changing and removing, on or off for one library. Only
+ * the view's switches call this (the tool is hidden from the model), so the
+ * choice is the user's. It lasts until the server starts again.
+ */
+export function setSwitches(libInput: LibraryInput | undefined, input: { additions?: boolean; changes?: boolean }): SwitchResult {
+  const limits = currentWriteLimits();
+  const id = libraryId(resolveLibrary(libInput));
+  if (!withinLimits(limits, id)) {
+    return { ok: false, library: id, ...switchesNow(id, limits), message: `Nothing was switched. ${limits.readOnly ? writeLimitsSaid(limits) : `The server's settings do not let it change ${libraryLabel(id)} (ZOTERO_WRITE_LIBRARIES).`}` };
+  }
+  if (input.additions === undefined && input.changes === undefined) return { ok: false, library: id, ...switchesNow(id, limits), message: "Nothing was switched: say what to switch, additions or changes." };
+  const next = { ...switched.get(id) };
+  if (input.additions !== undefined) next.additions = input.additions;
+  if (input.changes !== undefined) next.changes = input.changes;
+  switched.set(id, next);
+  const now = switchesNow(id, limits);
+  const said = [
+    input.additions === undefined ? "" : `Additions are ${now.additions ? "on" : "off"}`,
+    input.changes === undefined ? "" : `${input.additions === undefined ? "Changes" : "changes"} and removals are ${now.changes ? "on" : "off"}`,
+  ].filter(Boolean).join(" and ");
+  return { ok: true, library: id, ...now, message: `${said} for ${libraryLabel(id)}, until the server starts again.` };
+}
+
+const READ_ONLY_BECAUSE: Record<NonNullable<WriteLimits["readOnlyBecause"]>, string> = {
+  setting: "This server is set to read only (ZOTERO_READ_ONLY=1), so it changes nothing in Zotero.",
+  hosted: "This server can be reached from other computers, so it is read only and changes nothing in Zotero, unless ZOTERO_READ_ONLY=0 is set.",
+  unclear: "ZOTERO_READ_ONLY is set to something that is neither on nor off, so this server changes nothing in Zotero until it is 1 or 0.",
+};
+
+/** Says why nothing may be changed, or where the app may add and what changing waits for. */
+export function writeLimitsSaid(limits: WriteLimits): string {
+  if (limits.readOnly) return READ_ONLY_BECAUSE[limits.readOnlyBecause ?? "setting"];
+  if (limits.libraries !== "all" && limits.libraries.length === 0) return "The server's settings let it change no library: ZOTERO_WRITE_LIBRARIES names none that can be used.";
+  const where = limits.libraries === "all" ? "every library the key allows" : `only ${limits.libraries.map(libraryLabel).join(", ")} (ZOTERO_WRITE_LIBRARIES)`;
+  return limits.changesAtStart
+    ? `This server may add to, change and remove from ${where} (ZOTERO_ALLOW_CHANGES=1). The user can switch either off for a library in the Zotero view.`
+    : `This server may add to ${where}. Changing or removing what is already there is off until the user switches it on for a library in the Zotero view, and goes off again when the server starts again.`;
+}
+
+/** Says what the user has switched away from how the server started, or nothing when nothing was. */
+function switchesSaid(limits: WriteLimits): string {
+  if (limits.readOnly) return "";
+  const said: string[] = [];
+  for (const id of switched.keys()) {
+    const now = switchesNow(id, limits);
+    if (!withinLimits(limits, id)) continue;
+    if (now.changes !== limits.changesAtStart) said.push(`changes and removals are ${now.changes ? "on" : "off"} for ${libraryLabel(id)}`);
+    if (!now.additions) said.push(`additions are off for ${libraryLabel(id)}`);
+  }
+  return said.length === 0 ? "" : `Switched by the user for now: ${said.join("; ")}.`;
+}
+
+/**
+ * Called before a tool changes a library, and before it reads anything for the
+ * change. Throws when the settings or the user's switches do not allow that
+ * kind of change, saying what the user can do.
+ */
+function requireMay(lib: LibrarySpec, kind: ChangeKind): void {
+  const limits = currentWriteLimits();
+  const id = libraryId(lib);
+  if (limits.readOnly) throw new Error(`Nothing was changed. ${writeLimitsSaid(limits)} Only the user can change that, in the server's settings.`);
+  if (!withinLimits(limits, id)) {
+    const names = limits.libraries === "all" || limits.libraries.length === 0 ? "no library that can be used" : `only ${limits.libraries.map(libraryLabel).join(", ")}`;
+    throw new Error(`Nothing was changed. The server's settings do not let it change ${libraryLabel(id)}: ZOTERO_WRITE_LIBRARIES names ${names}. ` +
+      `To allow it, the user adds ${id} to ZOTERO_WRITE_LIBRARIES in the server's settings and starts the server again.`);
+  }
+  const now = switchesNow(id, limits);
+  if (kind === "add" ? now.additions : now.changes) return;
+  throw new Error(kind === "add"
+    ? `Nothing was added. The user has switched additions off for ${libraryLabel(id)}. Only they can switch them on again, with the “Additions” switch in the Zotero view (zotero_view shows it).`
+    : `Nothing was changed. Changing or removing what is already there is switched off for ${libraryLabel(id)}. ${now.additions ? "Adding is still allowed." : "Adding is switched off too."} ` +
+      "Only the user can switch it on, with the “Changes and removals” switch in the Zotero view (zotero_view shows it); it stays on until the server starts again. " +
+      "Where no view is shown, ZOTERO_ALLOW_CHANGES=1 in the server's settings starts the server with it on.");
+}
+
+/** The library a writing tool is to work on, once that kind of change (or each of several) is known to be allowed there. */
+function libraryToChange(input: LibraryInput | undefined, ...kinds: ChangeKind[]): LibrarySpec {
+  const lib = resolveLibrary(input);
+  for (const kind of kinds) requireMay(lib, kind);
+  return lib;
+}
 
 export interface ZoteroCollection {
   key: string;
@@ -295,8 +460,14 @@ export interface StatusLibrary {
   /** The library a tool works on when given none */
   default: boolean;
   read: boolean;
-  /** Whether this app can change it: the key's permission and, for a group, the group's own rule */
+  /** Whether this app may change it at all: the key's permission, a group's own rule, and the server's own settings */
   write: boolean;
+  /** Whether the key and the group's rule would allow changes, the server's settings aside */
+  keyAllowsWrite: boolean;
+  /** Whether the app may add to it now: `write`, and additions not switched off by the user */
+  additions: boolean;
+  /** Whether the app may change or remove what is in it now: `write`, and switched on by the user or by ZOTERO_ALLOW_CHANGES */
+  changes: boolean;
 }
 
 export interface StatusResult {
@@ -308,6 +479,8 @@ export interface StatusResult {
   /** What the key may do in the personal library */
   permissions?: { read: boolean; write: boolean; notes: boolean; files: boolean };
   libraries: StatusLibrary[];
+  /** What the server's own settings let it change: nothing when read only, otherwise "all" or the libraries listed; and whether changing and removing start switched on */
+  writing: { readOnly: boolean; libraries: "all" | string[]; changesAtStart: boolean; said: string };
   /** Whether changes are recorded so zotero_undo can reverse them, where, and how many are recorded */
   undo: { recording: boolean; file?: string; changes?: number };
   /** What is wrong and what to do about it. Empty when all is well. */
@@ -336,7 +509,14 @@ interface GroupInfo {
  * tool has failed. The key itself is never part of the answer.
  */
 export async function getStatus(): Promise<StatusResult> {
-  const problems: string[] = [];
+  const limits = currentWriteLimits();
+  const problems: string[] = [...limits.problems];
+  const writing = (): StatusResult["writing"] => ({ readOnly: limits.readOnly, libraries: limits.readOnly ? [] : limits.libraries, changesAtStart: limits.changesAtStart, said: writeLimitsSaid(limits) });
+  // What may be done in a library now, given whether the key allows changes there
+  const allowed = (id: string, keyAllowsWrite: boolean): Pick<StatusLibrary, "write" | "keyAllowsWrite" | "additions" | "changes"> => {
+    const now = switchesNow(id, limits);
+    return { write: keyAllowsWrite && withinLimits(limits, id), keyAllowsWrite, additions: keyAllowsWrite && now.additions, changes: keyAllowsWrite && now.changes };
+  };
   const app = { name: APP_NAME, version: APP_VERSION };
   const configuredGroups = new Set(listConfiguredLibraries().filter(l => l.type === "group").map(l => l.id));
   const defaultId = defaultLibraryId();
@@ -370,9 +550,9 @@ export async function getStatus(): Promise<StatusResult> {
   if (!key) {
     // Without the key's details only the settings can be reported
     const libraries: StatusLibrary[] = listConfiguredLibraries().map(l => ({
-      library: l.type === "user" ? "user" : l.id, type: l.type, name: l.label, configured: true, default: (l.type === "user" ? "user" : l.id) === defaultId, read: false, write: false,
+      library: l.type === "user" ? "user" : l.id, type: l.type, name: l.label, configured: true, default: (l.type === "user" ? "user" : l.id) === defaultId, read: false, ...allowed(l.type === "user" ? "user" : l.id, false),
     }));
-    return { ok: false, app, libraries, undo, problems, message: `Zotero could not be checked. ${problems.join(" ")}` };
+    return { ok: false, app, libraries, writing: writing(), undo, problems, message: `Zotero could not be checked. ${problems.join(" ")}` };
   }
 
   const userID = String(key.userID ?? "");
@@ -383,7 +563,8 @@ export async function getStatus(): Promise<StatusResult> {
   if (!permissions.read) problems.push("The key may not read the personal library. Allow library access for it at zotero.org/settings/keys.");
 
   const libraries: StatusLibrary[] = [{
-    library: "user", type: "user", name: "My Library", configured: envUser !== "", default: defaultId === "user", read: permissions.read, write: permissions.read && permissions.write,
+    library: "user", type: "user", name: "My Library", configured: envUser !== "", default: defaultId === "user", read: permissions.read,
+    ...allowed("user", permissions.read && permissions.write),
   }];
   const groupAccess = key.access?.groups ?? {};
   let groups: GroupInfo[] = [];
@@ -394,32 +575,43 @@ export async function getStatus(): Promise<StatusResult> {
   }
   for (const g of groups) {
     const id = String(g.id);
-    const allowed = groupAccess[id] ?? groupAccess.all ?? {};
+    const access = groupAccess[id] ?? groupAccess.all ?? {};
     const name = g.data?.name?.trim() || `Group ${id}`;
     if (g.data?.name?.trim()) groupNames.set(id, name);
     // A group may let only its admins change its library, whatever the key allows
     const mayEdit = g.data?.libraryEditing !== "admins" || g.meta?.isAdmin === true || String(g.data?.owner ?? "") === userID;
-    libraries.push({ library: id, type: "group", name, configured: configuredGroups.has(id), default: defaultId === id, read: allowed.library === true, write: allowed.library === true && allowed.write === true && mayEdit });
+    libraries.push({ library: id, type: "group", name, configured: configuredGroups.has(id), default: defaultId === id, read: access.library === true, ...allowed(id, access.library === true && access.write === true && mayEdit) });
   }
   for (const id of configuredGroups) {
     if (libraries.some(l => l.library === id)) continue;
-    libraries.push({ library: id, type: "group", name: `Group ${id}`, configured: true, default: defaultId === id, read: false, write: false });
+    libraries.push({ library: id, type: "group", name: `Group ${id}`, configured: true, default: defaultId === id, read: false, ...allowed(id, false) });
     problems.push(`Group ${id} is named in ZOTERO_GROUP_IDS, but this account is not a member of it, or the key may not see it.`);
   }
   const unreadable = libraries.filter(l => l.configured && l.type === "group" && !l.read && !problems.some(p => p.includes(`Group ${l.library} `)));
   for (const l of unreadable) problems.push(`The key may not read the group “${l.name}” (${l.library}), which is named in ZOTERO_GROUP_IDS. Allow it at zotero.org/settings/keys.`);
   if (!libraries.some(l => l.default)) problems.push(`The default library (ZOTERO_DEFAULT_LIBRARY=${defaultId}) is not one this key can reach.`);
 
+  // A library the settings name for changes must be one the key can change
+  if (!limits.byDefault && limits.libraries !== "all") {
+    for (const id of limits.libraries) {
+      const named = libraries.find(l => l.library === id);
+      if (!named) problems.push(`ZOTERO_WRITE_LIBRARIES names group ${id}, which this key cannot reach.`);
+      else if (!named.keyAllowsWrite) problems.push(`ZOTERO_WRITE_LIBRARIES names ${libraryLabel(id)}, but the key may not change it. Allow that at zotero.org/settings/keys, or take it off the list.`);
+    }
+  }
+
   const readable = libraries.filter(l => l.read);
-  const writable = libraries.filter(l => l.write);
+  const writable = libraries.filter(l => l.keyAllowsWrite);
   const count = (n: number): string => (n === 1 ? "1 library" : `${n} libraries`);
   const said = [
     `Zotero is reachable as ${key.username || `user ${userID}`}.`,
     `The key can read ${count(readable.length)} and change ${writable.length === readable.length ? (readable.length === 1 ? "it" : "all of them") : count(writable.length)}.`,
+    writeLimitsSaid(limits),
+    switchesSaid(limits),
     undo.recording ? `Changes are recorded for undo${undo.changes !== undefined ? ` (${undo.changes} so far)` : ""}.` : "Undo is off (ZOTERO_CHANGE_LOG=off): changes are made without a record.",
     ...problems,
-  ];
-  return { ok: problems.length === 0, message: said.join(" "), app, account: { userID, username: key.username ?? "" }, permissions, libraries, undo, problems };
+  ].filter(Boolean);
+  return { ok: problems.length === 0, message: said.join(" "), app, account: { userID, username: key.username ?? "" }, permissions, libraries, writing: writing(), undo, problems };
 }
 
 // ── The change log ────────────────────────────────────────────────────────────
@@ -576,6 +768,16 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
       : "There is nothing left to undo: no recorded change is still in effect. To put a change back, undo its undo by giving that changeId (see zotero_list_changes)." };
   }
   const lib: LibrarySpec = target.library;
+  // Undoing a change only puts things back, so it is allowed whatever is switched off, and in a library the
+  // app may no longer change. Undoing an undo makes the first change again, and that has to be allowed like
+  // any other change of its kind: an addition where adding is on, anything else where changing is.
+  let undosDeep = 0;
+  let first: Change = target;
+  for (let at: Change | undefined = target; at?.undoes; at = changes.find(c => c.id === at?.undoes)) {
+    undosDeep++;
+    first = changes.find(c => c.id === at?.undoes) ?? first;
+  }
+  if (currentWriteLimits().readOnly || undosDeep % 2 === 1) requireMay(lib, ADDING_TOOLS.has(first.tool) ? "add" : "change");
   const undid = { changeId: target.id, at: target.at, tool: target.tool, summary: target.summary, library: await libraryName(target.library) };
   if (status.get(target.id) === "undone") {
     const by = [...changes].reverse().find(c => c.undoes === target.id && !c.partial && status.get(c.id) === "in effect");
@@ -930,7 +1132,7 @@ export async function setTrashed(libInput: LibraryInput | undefined, input: { it
   const aim = toTrash ? "move to the trash" : "restore";
   if (itemKeys.length === 0 && collectionKeys.length === 0) return { ok: false, ...none, message: `Give the keys of the items (itemKeys) or collections (collectionKeys) to ${aim}.` };
   if (itemKeys.length > MAX_PER_WRITE || collectionKeys.length > MAX_PER_WRITE) return { ok: false, ...none, message: `At most ${MAX_PER_WRITE} items and ${MAX_PER_WRITE} collections can be given at once.` };
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, toTrash ? "change" : "add");
   const tool = toTrash ? "zotero_trash" : "zotero_restore_from_trash";
 
   const unchanged: string[] = [];
@@ -1112,7 +1314,7 @@ export async function addCollection(libInput: LibraryInput | undefined, input: {
   const parentKey = input.parentCollection?.trim() ?? "";
   if (!name) return { ok: false, message: "Give the new collection a name." };
   if (name.length > MAX_COLLECTION_NAME) return { ok: false, message: `A collection's name can have at most ${MAX_COLLECTION_NAME} characters; this one has ${name.length}.` };
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "add");
   if (parentKey) {
     const problem = await parentProblem(lib, parentKey);
     if (problem) return { ok: false, message: problem };
@@ -1130,7 +1332,7 @@ export async function addCollection(libInput: LibraryInput | undefined, input: {
 /** Renames a collection, moves it inside another or to the top level, or both. Guarded by the collection's version, recorded, and reversible. */
 export async function updateCollection(libInput: LibraryInput | undefined, input: { collectionKey: string; name?: string; parentCollection?: string | null }): Promise<CollectionResult> {
   const key = input.collectionKey.trim();
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "change");
   const collection = await oneCollection(lib, key);
   if (!collection) return { ok: false, message: `No collection has the key ${key} in this library. zotero_list_collections gives the keys.` };
   const was = { name: collection.data.name, parent: collection.data.parentCollection || null };
@@ -1596,7 +1798,7 @@ export async function createItems(
   libInput: LibraryInput | undefined,
   items: Array<Record<string, unknown>>,
 ): Promise<{ successful: Record<string, ZoteroItemRaw>; failed: Record<string, { code: number; message: string }>; unchanged: Record<string, unknown> }> {
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "add");
   await requireChangeLog();
   const { body } = await zoteroFetch(lib, `/items`, { method: "POST", body: items });
   const j = body as {
@@ -1874,12 +2076,13 @@ export async function addByIdentifier(
   if (!id) {
     return { ok: false, status: "invalid", message: `“${input.identifier.trim().slice(0, 80)}” is not a DOI, an ISBN or a PubMed ID. Examples: 10.1038/nature12373, 9780262033848, PMID 23903748.` };
   }
+  // Checked before the work is looked up, so that nothing is asked of anyone for a change that cannot be made
+  const lib = libraryToChange(libInput, "add");
   const found = await lookup(id);
   if (!found) {
     const where = id.kind === "doi" ? "the DOI system" : id.kind === "pmid" ? "PubMed" : "Open Library";
     return { ok: false, status: "not_found", identifier: id, message: `No record for ${KIND_NAME[id.kind]} ${id.value} was found in ${where}. Check it for a typing mistake, or add the item by hand.` };
   }
-  const lib = resolveLibrary(libInput);
   const { item, left_out } = await asZoteroItem(found);
   if (input.tags?.length) item.tags = [...new Set(input.tags.map(t => t.trim()).filter(Boolean))].map(tag => ({ tag }));
   if (input.collections?.length) item.collections = input.collections;
@@ -2074,7 +2277,7 @@ export async function updateItem(
   itemKey: string,
   changes: { fields?: Record<string, unknown>; creators?: EditCreator[]; version?: number },
 ): Promise<UpdateResult> {
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "change");
   const { body } = await zoteroFetch(lib, `/items/${itemKey}`);
   const raw = body as ZoteroItemRaw;
   const plan = planEdit(raw.data, await templateFields(raw.data.itemType), changes);
@@ -2140,7 +2343,7 @@ export async function editNote(
   const key = input.itemKey.trim();
   const mode = input.mode ?? "append";
   const refuse = (message: string): NoteEditResult => ({ ok: false, key, message });
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, input.mode === "replace" ? "change" : "add");
   const found = isKey(key) ? ((await zoteroFetch(lib, "/items", { query: { itemKey: key, includeTrashed: 1, limit: 1 } })).body as ZoteroItemRaw[]) : [];
   const raw = found[0];
   if (!raw) return refuse(`No item has the key ${key} in this library. zotero_get_notes gives the keys of an item's notes.`);
@@ -2226,7 +2429,7 @@ export async function moveItems(
   if (keys.length === 0) return { ok: false, ...none, message: "Give the keys of the items to move." };
   if (keys.length > 50) return { ok: false, ...none, message: `At most 50 items can be moved at once; ${keys.length} were given.` };
   if (addTo.length === 0 && removeFrom.length === 0) return { ok: false, ...none, message: "Say which collection to add the items to (addTo), or to take them out of (removeFrom)." };
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, ...((input.removeFrom?.length ?? 0) > 0 ? (input.addTo?.length ?? 0) > 0 ? ["add", "change"] as const : ["change"] as const : ["add"] as const));
 
   if (addTo.length > 0) {
     const { body } = await zoteroFetch(lib, "/collections", { query: { collectionKey: addTo.join(","), limit: 100 } });
@@ -2283,7 +2486,7 @@ export async function moveItems(
 
 /** Takes tags off an item. A tag the item does not have is ignored. */
 export async function removeTags(libInput: LibraryInput | undefined, itemKey: string, tags: string[]): Promise<{ removed: string[]; allTags: string[] } & Recorded> {
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "change");
   const { raw, tags: existing } = await fetchItemAndTags(lib, itemKey);
   const unwanted = new Set(tags.map(t => t.trim()).filter(Boolean));
   // Each tag is kept as Zotero stores it, so one it added from the source's keywords stays that kind
@@ -2425,7 +2628,7 @@ export async function renameTags(
   if (newName.length > MAX_TAG_LENGTH) return { ok: false, ...none, message: `A tag can be at most ${MAX_TAG_LENGTH} characters long; this name has ${newName.length}.` };
   if (olds.length === 0) return { ok: false, ...none, message: "Give the tags to rename, by their exact names (zotero_list_tags shows them). A tag that already has the new name needs no change." };
   if (olds.length > 50) return { ok: false, ...none, message: `At most 50 tags can be renamed at once; ${olds.length} were given.` };
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "change");
 
   const { found, tags, more } = await itemsCarrying(lib, olds);
   const not_found = tags.filter(t => t.items === 0).map(t => t.tag);
@@ -2517,7 +2720,7 @@ export async function deleteTags(
   const names = [...new Set(input.tags.map(t => t.trim()).filter(Boolean))];
   if (names.length === 0) return { ok: false, ...none, message: "Give the tags to delete, by their exact names (zotero_list_tags shows them)." };
   if (names.length > 50) return { ok: false, ...none, message: `At most 50 tags can be deleted at once; ${names.length} were given.` };
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "change");
 
   const { found, tags, more } = await itemsCarrying(lib, names);
   const not_found = tags.filter(t => t.items === 0).map(t => t.tag);
@@ -2573,7 +2776,7 @@ async function fetchItemAndTags(lib: LibrarySpec, itemKey: string): Promise<{ ra
 }
 
 export async function addTags(libInput: LibraryInput | undefined, itemKey: string, newTags: string[]): Promise<{ added: string[]; allTags: string[] } & Recorded> {
-  const lib = resolveLibrary(libInput);
+  const lib = libraryToChange(libInput, "add");
   const { raw, tags: existing } = await fetchItemAndTags(lib, itemKey);
   const have = new Set(existing.map(t => t.tag));
   const added: TagRef[] = [...new Set(newTags.map(t => t.trim()).filter(Boolean))].filter(t => !have.has(t)).map(tag => ({ tag }));
@@ -2606,12 +2809,18 @@ const READ_ONLY_TOOLS = new Set([
   "zotero_get_notes", "zotero_search_fulltext", "zotero_list_duplicates",
 ]);
 
+/** The tools that only ever add: what one of them did can be done again where adding is switched on (undoChange) */
+const ADDING_TOOLS = new Set(["zotero_create_item", "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_add_collection", "zotero_restore_from_trash"]);
+
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash", "zotero_edit_note", "zotero_rename_tags", "zotero_delete_tags"]);
 
 // Tools that change nothing in the library but do something on the user's screen: they show an
 // item or open a file in the Zotero program. They are not marked as only reading, so that a host
 // asks before the first one, and showing the same thing twice is the same as showing it once.
 const SHOWING_TOOLS = new Set(["zotero_select", "zotero_open"]);
+
+/** The servers made while the settings said read only (createServer) */
+const readOnlyServers = new WeakSet<McpServer>();
 
 /** How a title begins: one of these for a tool that only reads, */
 export const READING_VERBS = ["Check", "Export", "Format", "Get", "List", "Read", "Search", "View"];
@@ -2634,6 +2843,8 @@ function addTool<Shape extends z.ZodRawShape>(
   handler: (args: z.infer<z.ZodObject<Shape>>) => Promise<CallToolResult>,
 ): void {
   const readOnly = READ_ONLY_TOOLS.has(name);
+  // A read-only server does not offer the tools that change a library, so a host never lists them
+  if (readOnlyServers.has(server) && !readOnly && !SHOWING_TOOLS.has(name)) return;
   server.registerTool(
     name,
     {
@@ -2655,7 +2866,10 @@ function addTool<Shape extends z.ZodRawShape>(
  * it, the tools that show things in Zotero answer with the link instead.
  */
 export function createServer(options: { open?: Opener; scanWaitMs?: number; tagBudgetMs?: number } = {}): McpServer {
-  const server = new McpServer({ name: APP_NAME, version: APP_VERSION }, { instructions: INSTRUCTIONS });
+  const limits = currentWriteLimits();
+  const server = new McpServer({ name: APP_NAME, version: APP_VERSION }, { instructions: instructionsFor(limits) });
+  if (limits.readOnly) readOnlyServers.add(server);
+  const offered = (name: string): boolean => !limits.readOnly || READ_ONLY_TOOLS.has(name) || SHOWING_TOOLS.has(name);
   // What this server has read of each library for zotero_list_duplicates; it lasts as long as the server runs
   const scans: DuplicateScans = new Map();
 
@@ -2709,7 +2923,8 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
         "  zotero_restore_from_trash — bring items or collections back from the trash",
         "  zotero_list_changes      — the changes this app has made, newest first, each with its changeId",
         "  zotero_undo              — reverse a change this app made (the latest, or one by changeId)",
-      ].join("\n") }],
+        // A read-only server names only the tools it has
+      ].filter(line => offered(/^ {2}(zotero_\w+)/.exec(line)?.[1] ?? "zotero_view")).concat(["", writeLimitsSaid(limits)]).join("\n") }],
     }),
   );
 
@@ -2719,7 +2934,7 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
     "zotero_status",
     "Check Zotero status",
     "Check that Zotero can be reached, and get this app's version, the account the API key belongs to, the libraries it can reach " +
-    "(with the value to pass as `library`, and whether each can be read and changed), and whether changes are being recorded for undo. " +
+    "(with the value to pass as `library`, whether each can be read, and whether adding to it and changing what is in it are switched on now), and whether changes are being recorded for undo. " +
     "Anything wrong is listed in `problems` with what to do about it. Call it when another tool fails, or before changing a group library.",
     {},
     async () => {
@@ -3549,12 +3764,42 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
     server,
     "zotero_list_libraries",
     "List Zotero libraries",
-    "List the libraries this server has been configured to access (personal + groups).",
+    "List the libraries this server has been configured to access (personal + groups), each with whether adding to it and changing what is in it are switched on now.",
     {},
     async () => {
-      return { content: [{ type: "text" as const, text: JSON.stringify({ libraries: await listLibraries(), defaultLibrary: defaultLibraryId() }) }] };
+      return { content: [{ type: "text" as const, text: JSON.stringify({ libraries: await listLibraries(), defaultLibrary: defaultLibraryId(), readOnly: currentWriteLimits().readOnly }) }] };
     },
   );
+
+  // ── the view's switches ──────────────────────────────────────────────────────
+  // Marked for the view only, so a host does not offer it to the model: what may be changed is the user's choice.
+  if (!limits.readOnly) {
+    registerAppTool(
+      server,
+      "zotero_allow",
+      {
+        title: "Update what may be changed in a Zotero library",
+        description:
+          "For the switches in the Zotero view, which the user works by hand: turns adding, or changing and removing, on or off for one library until the server starts again. " +
+          "It is not for the model to call. What may be changed is the user's own choice: if they ask for it in words, show the view with zotero_view so they can use the switch.",
+        inputSchema: z.object({
+          additions: z.boolean().optional().describe("Whether new things may be added"),
+          changes:   z.boolean().optional().describe("Whether what is already there may be changed or removed"),
+          library:   LibrarySchema,
+        }),
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        _meta: { ui: { resourceUri: RESOURCE_URI, visibility: ["app"] } },
+      },
+      async ({ additions, changes, library }) => {
+        try {
+          const result = setSwitches(library, { additions, changes });
+          return { content: [{ type: "text" as const, text: JSON.stringify(result) }], ...(result.ok ? {} : { isError: true }) };
+        } catch (e) {
+          return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+        }
+      },
+    );
+  }
 
   // ── UI resource ──────────────────────────────────────────────────────────────
   registerAppResource(

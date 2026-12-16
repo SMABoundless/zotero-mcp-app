@@ -4,7 +4,8 @@
 //   npm run build && npm run preview
 //
 // then open dist/preview/index.html. Add #dark to the address for the dark
-// theme. The page stands in for the host: it answers the view's tool calls
+// theme, #group to open the group library, which may not be changed, and
+// #readonly for a server that changes nothing. The page stands in for the host: it answers the view's tool calls
 // from the sample library below. Nothing is saved anywhere.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -53,8 +54,22 @@ const HOST = `
     DOI: i.doi, ISSN: "", url: i.url, language: "", abstractNote: i.abstractNote, extra: "", ...(i.more || {}),
     creators: i.creators.map((n, x) => { const p = n.split(" "); return { creatorType: (i.roles || [])[x] || "author", firstName: p[0], lastName: p.slice(1).join(" ") }; }),
   });
+  const SWITCHES = { additions: !location.hash.includes("readonly"), changes: location.hash.includes("changes") && !location.hash.includes("readonly") };
   const tools = {
-    zotero_list_libraries: () => ({ libraries: [{ type: "user", id: "1", label: "My Library" }, { type: "group", id: "2", label: "Example Research Group" }], defaultLibrary: "user" }),
+    // As the server starts: additions on and changes off in My Library (#changes starts with both on). The group is one the
+    // settings leave out, so choosing it (#group) shows the view with no switches and no editing controls; #readonly does that for both.
+    zotero_list_libraries: () => ({
+      libraries: [
+        { type: "user", id: "1", label: "My Library", withinLimits: !location.hash.includes("readonly"), ...SWITCHES },
+        { type: "group", id: "2", label: "Example Research Group", withinLimits: false, additions: false, changes: false },
+      ],
+      defaultLibrary: location.hash.includes("group") ? "2" : "user", readOnly: location.hash.includes("readonly"),
+    }),
+    zotero_allow: (a) => {
+      if (a.additions !== undefined) SWITCHES.additions = a.additions;
+      if (a.changes !== undefined) SWITCHES.changes = a.changes;
+      return { ok: true, library: "user", ...SWITCHES, message: "Switched." };
+    },
     zotero_list_collections: () => ({ collections: DATA.collections }),
     zotero_search: (a) => {
       const q = (a.query || "").toLowerCase();

@@ -18,3 +18,12 @@ services:
       # anyone with the address could read and change the library.
       - key: MCP_AUTH_TOKEN
         sync: false
+      # A server other computers can reach is read only. Set this to 0 to let
+      # it change the library, ZOTERO_WRITE_LIBRARIES to say which ones, and
+      # ZOTERO_ALLOW_CHANGES=1 to start with changes and removals switched on.
+      - key: ZOTERO_READ_ONLY
+        sync: false
+      - key: ZOTERO_WRITE_LIBRARIES
+        sync: false
+      - key: ZOTERO_ALLOW_CHANGES
+        sync: false

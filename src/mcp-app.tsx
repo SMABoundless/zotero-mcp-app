@@ -14,7 +14,7 @@ import {
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.21.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.22.0" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
@@ -41,7 +41,15 @@ interface Library {
   type: "user" | "group";
   id: string;
   label: string;
+  /** False when the server's settings do not let the app change this library at all, so it has no switches. Absent on an older server, as the two below are */
+  withinLimits?: boolean;
+  /** Whether new things may be added to it now */
+  additions?: boolean;
+  /** Whether what is already in it may be changed or removed now */
+  changes?: boolean;
 }
+/** What to pass as a tool's `library`: "user", or a group's ID */
+const idOf = (l: Library): string => (l.type === "user" ? "user" : l.id);
 
 interface SearchResult {
   items: SimpleItem[];
@@ -667,9 +675,25 @@ function EditItemForm({ detail, library, onSaved, onCancel }: {
   );
 }
 
+// ── A switch for what may be changed in a library ────────────────────────────
+// Its state is said in words as well as shown, so it does not rest on colour.
+function Switch({ label, on, busy, onChange }: { label: string; on: boolean; busy: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <button type="button" role="switch" aria-checked={on} className={`switch${on ? " is-on" : ""}`} disabled={busy} onClick={() => onChange(!on)}>
+      <span className="switch-track" aria-hidden="true"><span className="switch-thumb" /></span>
+      <span className="switch-label">{label}</span>
+      <span className="switch-state">{on ? "On" : "Off"}</span>
+    </button>
+  );
+}
+
 // ── One item in full ─────────────────────────────────────────────────────────
-function ItemDetailView({ detail, library, collections, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded, onTag, onReload, onMoved }: {
+function ItemDetailView({ detail, library, canAdd, canChange, collections, style, onStyle, format, onFormat, onBack, onTagsUpdated, onNoteAdded, onTag, onReload, onMoved }: {
   detail: ItemDetail;
+  /** False where additions are switched off: the item is shown without the controls that add to it */
+  canAdd: boolean;
+  /** False where changes and removals are switched off: the item is shown without the controls that edit it or take things away */
+  canChange: boolean;
   collections: Collection[];
   onTag: (tag: string) => void;
   /** Reads the item again after a change */
@@ -777,7 +801,7 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
           {[it.creators.join(", "), it.year, it.publicationTitle].filter(Boolean).join(" · ")}
         </div>
 
-        {editing ? (
+        {editing && canChange ? (
           <EditItemForm
             detail={detail}
             library={library}
@@ -790,7 +814,7 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
           />
         ) : detail.raw && (
           <div className="button-row" style={{ marginTop: 10 }}>
-            <button type="button" className="button is-quiet" onClick={() => { setEditing(true); setStatus(null); }}>Edit details</button>
+            {canChange && <button type="button" className="button is-quiet" onClick={() => { setEditing(true); setStatus(null); }}>Edit details</button>}
             <InZotero tool="zotero_select" args={{ itemKey: it.key, library }} label="Show in Zotero" />
           </div>
         )}
@@ -841,7 +865,7 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
 
         <section className="detail-section">
           <h3 className="section-label">Tags</h3>
-          {it.tags.length === 0 ? <p className="meta">No tags yet.</p> : removingTags ? (
+          {it.tags.length === 0 ? <p className="meta">{canAdd ? "No tags yet." : "No tags."}</p> : removingTags && canChange ? (
             <div className="tags">
               {it.tags.map((t) => (
                 <button key={t} type="button" className="tag is-button is-removable" disabled={tagBusy} onClick={() => removeTag(t)} aria-label={`Remove the tag ${t}`}>
@@ -850,19 +874,21 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
               ))}
             </div>
           ) : <Tags tags={it.tags} onPick={onTag} />}
-          {it.tags.length > 0 && (
+          {canChange && it.tags.length > 0 && (
             <button type="button" className="link-button" style={{ marginTop: 6 }} onClick={() => setRemovingTags(!removingTags)}>
               {removingTags ? "Done removing tags" : "Remove tags"}
             </button>
           )}
-          <form className="inline-form" onSubmit={addTag} style={{ marginTop: 8 }}>
-            <label className="visually-hidden" htmlFor="new-tag">Add tags, separated by commas</label>
-            <input id="new-tag" className="input" value={newTag} onChange={(e) => setNewTag(e.target.value)}
-              placeholder="Add tags, separated by commas" autoComplete="off" />
-            <button type="submit" className="button" disabled={tagBusy || !newTag.trim()}>
-              {tagBusy ? "Adding…" : "Add"}
-            </button>
-          </form>
+          {canAdd && (
+            <form className="inline-form" onSubmit={addTag} style={{ marginTop: 8 }}>
+              <label className="visually-hidden" htmlFor="new-tag">Add tags, separated by commas</label>
+              <input id="new-tag" className="input" value={newTag} onChange={(e) => setNewTag(e.target.value)}
+                placeholder="Add tags, separated by commas" autoComplete="off" />
+              <button type="submit" className="button" disabled={tagBusy || !newTag.trim()}>
+                {tagBusy ? "Adding…" : "Add"}
+              </button>
+            </form>
+          )}
         </section>
 
         <section className="detail-section">
@@ -872,19 +898,21 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
               {it.collections.map((key) => (
                 <li key={key}>
                   <span>{nameOf(key)}</span>{" "}
-                  <button type="button" className="link-button" disabled={moveBusy}
-                    onClick={() => move({ removeFrom: [key] }, `Taken out of “${nameOf(key)}”. The item is still in your library.`)}
-                    aria-label={`Take this item out of the collection ${nameOf(key)}`}>
-                    Take out
-                  </button>
+                  {canChange && (
+                    <button type="button" className="link-button" disabled={moveBusy}
+                      onClick={() => move({ removeFrom: [key] }, `Taken out of “${nameOf(key)}”. The item is still in your library.`)}
+                      aria-label={`Take this item out of the collection ${nameOf(key)}`}>
+                      Take out
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
           )}
-          {adding ? (
+          {adding && canAdd ? (
             <CollectionPicker collections={collections} exclude={it.collections} busy={moveBusy} onCancel={() => setAdding(false)}
               onChoose={(key, name) => move({ addTo: [key] }, `Added to “${name}”.`)} />
-          ) : (
+          ) : canAdd && (
             <button type="button" className="button is-quiet" style={{ marginTop: 8 }} onClick={() => { setAdding(true); setStatus(null); }}>Add to a collection</button>
           )}
         </section>
@@ -892,16 +920,19 @@ function ItemDetailView({ detail, library, collections, style, onStyle, format, 
         <section className="detail-section">
           <h3 className="section-label">Notes ({detail.notes.length})</h3>
           {detail.notes.map((n) => <div key={n.key} className="note">{n.text || n.snippet}</div>)}
-          <form onSubmit={addNote}>
-            <label className="visually-hidden" htmlFor="new-note">Add a note</label>
-            <textarea id="new-note" className="input" value={note} onChange={(e) => setNote(e.target.value)}
-              placeholder="Add a note" rows={3} />
-            <div className="button-row">
-              <button type="submit" className="button" disabled={noteBusy || !note.trim()}>
-                {noteBusy ? "Saving…" : "Add note"}
-              </button>
-            </div>
-          </form>
+          {!canAdd && detail.notes.length === 0 && <p className="meta">No notes.</p>}
+          {canAdd && (
+            <form onSubmit={addNote}>
+              <label className="visually-hidden" htmlFor="new-note">Add a note</label>
+              <textarea id="new-note" className="input" value={note} onChange={(e) => setNote(e.target.value)}
+                placeholder="Add a note" rows={3} />
+              <div className="button-row">
+                <button type="submit" className="button" disabled={noteBusy || !note.trim()}>
+                  {noteBusy ? "Saving…" : "Add note"}
+                </button>
+              </div>
+            </form>
+          )}
         </section>
 
         {detail.attachments.length > 0 && (
@@ -1238,6 +1269,7 @@ function ZoteroApp() {
   const [panel, setPanel] = useState<"cite" | "export">("cite");
   const [moving, setMoving] = useState<"" | "add" | "remove">(""); // moving the ticked items
   const [moveBusy, setMoveBusy] = useState(false);
+  const [switching, setSwitching] = useState(false);
   const started = useRef(false);
   const latest = useRef(0); // the newest list request, so an older reply cannot overwrite it
 
@@ -1289,7 +1321,6 @@ function ZoteroApp() {
           setReady(true);
           return;
         }
-        const idOf = (l: Library): string => (l.type === "user" ? "user" : l.id);
         const preferred = libs.find((l) => idOf(l) === defaultLibrary) ?? libs.find((l) => l.type === "user") ?? libs[0];
         setLibraryId(idOf(preferred));
       } catch (e) {
@@ -1435,7 +1466,27 @@ function ZoteroApp() {
     });
   };
 
-  const view = detail ? "detail" : adding ? "add" : citing ? "cite" : "list";
+  // What may be done in this library now. Controls that would be refused are not offered:
+  // none in a library the server's settings leave out, and otherwise as the two switches stand.
+  const current = libraries.find((l) => idOf(l) === libraryId);
+  const withinLimits = current?.withinLimits !== false;
+  const canAdd = withinLimits && current?.additions !== false;
+  const canChange = withinLimits && current?.changes !== false;
+  const view = detail ? "detail" : adding && canAdd ? "add" : citing ? "cite" : "list";
+
+  // The user's own choice, kept by the server until it starts again. Only this view can make it.
+  const setSwitch = async (which: "additions" | "changes", on: boolean) => {
+    setSwitching(true);
+    setError("");
+    try {
+      const r = await callTool<{ ok: boolean; message: string; additions?: boolean; changes?: boolean }>("zotero_allow", { [which]: on, library: libraryId });
+      if (r.ok) setLibraries((prev) => prev.map((l) => (idOf(l) === libraryId ? { ...l, additions: r.additions, changes: r.changes } : l)));
+      else setError(r.message);
+    } catch (e) {
+      setError(`The switch was not changed. ${message(e)}`);
+    }
+    setSwitching(false);
+  };
   const shown = rangeText(start, items.length, total);
 
   return (
@@ -1447,13 +1498,23 @@ function ZoteroApp() {
             <label className="visually-hidden" htmlFor="library">Library</label>
             <select id="library" className="input" value={libraryId} onChange={(e) => setLibraryId(e.target.value)}>
               {libraries.map((l) => (
-                <option key={`${l.type}-${l.id}`} value={l.type === "user" ? "user" : l.id}>{l.label}</option>
+                <option key={`${l.type}-${l.id}`} value={idOf(l)}>{l.label}{l.withinLimits === false ? " (read only)" : ""}</option>
               ))}
             </select>
           </>
         )}
+        {!withinLimits && <span className="read-only-mark">Read only</span>}
         <span className="brand-note">Unofficial app · your data from Zotero</span>
       </header>
+
+      {libraryId && withinLimits && (
+        <div className="switch-bar" role="group" aria-label="What may be changed in this library">
+          <span className="switch-bar-label">In this library</span>
+          <Switch label="Additions" on={canAdd} busy={switching} onChange={(on) => void setSwitch("additions", on)} />
+          <Switch label="Changes and removals" on={canChange} busy={switching} onChange={(on) => void setSwitch("changes", on)} />
+          <span className="switch-bar-note">For Claude and for this view. Your choice lasts until the server starts again.</span>
+        </div>
+      )}
 
       <div className="layout">
         <nav className={`sidebar${sidebarShut ? " is-shut" : ""}`} aria-label="Collections">
@@ -1521,7 +1582,7 @@ function ZoteroApp() {
                 placeholder={`Search ${selectedCol ? "this collection" : "all items"}`} autoComplete="off" />
               <button type="submit" className="button" disabled={!libraryId}>Search</button>
               {query && <button type="button" className="button is-plain" onClick={clearSearch}>Clear</button>}
-              {view === "list" && (
+              {view === "list" && canAdd && (
                 <button type="button" className="button is-quiet" disabled={!libraryId}
                   onClick={() => { setAdding(true); setNotice(""); }}>
                   Add item
@@ -1530,6 +1591,11 @@ function ZoteroApp() {
             </form>
           </div>
 
+          {!withinLimits && ready && (
+            <p className="read-only-note">
+              This library is read only here: the app's settings do not allow changes to it. You can still search, read, cite and export.
+            </p>
+          )}
           {error && <div className="error" role="alert">{error}</div>}
           {notice && <div className="success" role="status">{notice}</div>}
           {blockedLink && (
@@ -1572,6 +1638,8 @@ function ZoteroApp() {
               key={detail.item.key}
               detail={detail}
               library={libraryId}
+              canAdd={canAdd}
+              canChange={canChange}
               collections={collections}
               onReload={() => loadItem(detail.item.key)}
               onMoved={() => { void loadCollections(libraryId); void runSearch(libraryId, start, selectedCol, query); }}
@@ -1661,8 +1729,8 @@ function ZoteroApp() {
                   </span>
                   <button type="button" className="button" onClick={() => { setPanel("cite"); setCiting("picked"); setNotice(""); }}>Create bibliography</button>
                   <button type="button" className="button is-quiet" onClick={() => { setPanel("export"); setCiting("picked"); setNotice(""); }}>Export</button>
-                  <button type="button" className="button is-quiet" aria-expanded={moving === "add"} onClick={() => setMoving(moving === "add" ? "" : "add")}>Add to collection</button>
-                  {selectedCol && (
+                  {canAdd && <button type="button" className="button is-quiet" aria-expanded={moving === "add"} onClick={() => setMoving(moving === "add" ? "" : "add")}>Add to collection</button>}
+                  {canChange && selectedCol && (
                     <button type="button" className="button is-quiet" aria-expanded={moving === "remove"} onClick={() => setMoving(moving === "remove" ? "" : "remove")}>Take out of this collection</button>
                   )}
                   <button type="button" className="button is-plain" onClick={() => { setPicked(new Map()); setMoving(""); }}>Clear choices</button>
@@ -1685,7 +1753,7 @@ function ZoteroApp() {
             </div>
           )}
 
-          {view === "list" && moving === "add" && picked.size > 0 && (
+          {view === "list" && moving === "add" && canAdd && picked.size > 0 && (
             <div className="card move-panel">
               <h2 className="section-label">Add {picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`} to a collection</h2>
               <p className="meta">They stay in the collections they are already in.</p>
@@ -1693,7 +1761,7 @@ function ZoteroApp() {
                 onChoose={(key, name) => movePicked({ addTo: [key] }, name)} />
             </div>
           )}
-          {view === "list" && moving === "remove" && picked.size > 0 && selectedCol && (
+          {view === "list" && moving === "remove" && canChange && picked.size > 0 && selectedCol && (
             <div className="card move-panel" role="group" aria-label="Take items out of this collection">
               <p>
                 Take {picked.size === 1 ? "1 chosen item" : `${picked.size} chosen items`} out of “{collectionName}”?

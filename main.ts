@@ -8,6 +8,9 @@ import { describeFullTextConfig, fullTextConfig } from "./full-text.js";
 import {
   changeLogFile,
   createServer,
+  currentWriteLimits,
+  setOpenToOtherComputers,
+  writeLimitsSaid,
   collectionRows,
   listCollections,
   searchItems,
@@ -49,6 +52,8 @@ async function startStreamableHTTPServer(): Promise<void> {
   const port = parseInt(process.env.PORT ?? "3001", 10);
   const access = accessSettings(process.env);
   if (access.problem) throw new Error(access.problem);
+  // A server other computers can reach changes nothing unless its settings say it may (ZOTERO_READ_ONLY=0)
+  setOpenToOtherComputers(access.token !== null);
   const app  = createMcpExpressApp({ host: access.host });
 
   // Everything that reads or changes the library needs the secret, when one is set
@@ -157,6 +162,9 @@ async function startStreamableHTTPServer(): Promise<void> {
     console.log(access.token
       ? "Access: every request must carry the secret in MCP_AUTH_TOKEN."
       : "Access: this computer only. Set MCP_AUTH_TOKEN to allow other computers.");
+    const limits = currentWriteLimits();
+    for (const problem of limits.problems) console.warn(`WARNING: ${problem}`);
+    console.log(`Changes: ${writeLimitsSaid(limits)}`);
     const libs = listConfiguredLibraries();
     if (!libs.length) {
       console.warn("WARNING: no libraries configured. Set ZOTERO_USER_ID and/or ZOTERO_GROUP_IDS.");
@@ -177,6 +185,10 @@ async function startStreamableHTTPServer(): Promise<void> {
 async function startStdioServer(): Promise<void> {
   // Started this way, the server is on the user's own computer, so it may hand links to the Zotero program there.
   // Over HTTP it may be anywhere, and it is given no way to open them.
+  // What limits its changes is said on the error stream when it is read only or a setting could not be understood.
+  const limits = currentWriteLimits();
+  for (const problem of limits.problems) console.error(problem);
+  if (limits.readOnly) console.error(writeLimitsSaid(limits));
   await createServer({ open: systemOpener() }).connect(new StdioServerTransport());
 }
 
