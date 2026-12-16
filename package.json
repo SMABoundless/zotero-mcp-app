@@ -9,6 +9,7 @@
     "dev": "concurrently --raw \"cross-env NODE_ENV=development INPUT=mcp-app.html vite build --watch\" \"tsx watch main.ts\"",
     "start:stdio": "node dist/main.js --stdio",
     "test": "tsx --test test/*.test.ts",
+    "typecheck:test": "tsc --noEmit",
     "preview": "tsx scripts/preview.ts"
   },
   "dependencies": {

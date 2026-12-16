@@ -324,10 +324,11 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 
 ```bash
 npm test                          # 272 tests; none of them contacts Zotero or a lookup service
+npm run typecheck:test            # type-checks the view, the server, the tests and the scripts, without building
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
-On GitHub the same three commands run on every pull request, on Node 22 and 24, and Dependabot proposes dependency updates once a week.
+The build starts with that type-check, so a type error in a test or a script stops it. On GitHub `npm test`, `npm run build` and `npm run preview` run on every pull request, on Node 22 and 24, and Dependabot proposes dependency updates once a week.
 
 The preview page shows the view with a made-up library, so layout and colours can be checked in a browser without Claude or a Zotero account. Add `#dark` to its address for the dark theme, `#changes` to start with changes and removals switched on, `#group` to open a library the settings leave out, and `#readonly` for a server that changes nothing. Nothing is saved.
 
