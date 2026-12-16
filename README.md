@@ -317,13 +317,13 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - A failed tool call is marked as an error, so the model does not mistake it for a result.
 - Each tool tells the host whether it only reads or also writes, and whether it alters what is already there. None deletes an item, a note, a file or a collection: `zotero_trash`, and undoing an addition, move things to Zotero's trash. `zotero_delete_tags` takes tags off items, which undo puts back.
 - Each tool has a title, which is what you see when Claude asks to use it. A title that begins with Add, Update, Move, Remove, Rename, Restore or Undo changes the library; the others (List, Search, Get, Read, Format, Export, Check, View) only read.
-- Rules that hold for every tool (which library a tool works on, asking before overwriting, undo, what to do when Zotero asks the app to wait) are sent once, as the server's instructions, when it connects.
+- Rules that hold for every tool (which library a tool works on, asking before overwriting, undo, what to do when Zotero asks the app to wait) are sent once, as the server's instructions, when it connects. They are kept under 2,000 characters however the server is set up, because a host may cut what runs longer; the detail is in each tool's description and in what a tool answers when it refuses.
 - `zotero_status` reaches every group your key can see, not only those in `ZOTERO_GROUP_IDS`: any of them can be used by passing its ID as `library`. `ZOTERO_GROUP_IDS` decides which appear in the view.
 
 ## Checking your work
 
 ```bash
-npm test                          # 272 tests; none of them contacts Zotero or a lookup service
+npm test                          # 273 tests; none of them contacts Zotero or a lookup service
 npm run typecheck:test            # type-checks the view, the server, the tests and the scripts, without building
 npm run build && npm run preview  # writes dist/preview/index.html
 ```

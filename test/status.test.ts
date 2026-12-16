@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { APP_VERSION, READING_VERBS, SHOWING_VERBS, WRITING_VERBS } from "../server.js";
+import { APP_VERSION, INSTRUCTIONS_LIMIT, READING_VERBS, SHOWING_VERBS, WRITING_VERBS, instructionsFor } from "../server.js";
 import { startHarness, jsonOf, on, type Route } from "./helpers/harness.js";
 
 const ROOT = path.dirname(import.meta.dirname);
@@ -56,8 +56,8 @@ test("the server says once what holds for every tool", async () => {
   const { client, close } = await startHarness([]);
   try {
     const instructions = client.getInstructions() ?? "";
-    for (const rule of [/default library/, /zotero_status lists the libraries/, /titles begin with Add, Update, Move, Remove, Rename, Restore or Undo/, /cannot empty the trash/, /get the user's go-ahead/,
-      /Nothing is ever deleted for good/, /zotero_undo reverses/, /Zotero's trash/, /Do not write them yourself/, /asked the app to wait/]) {
+    for (const rule of [/default library/, /zotero_status lists the libraries/, /titles begin with Add, Update, Move, Remove, Rename, Restore or Undo/, /Zotero's trash, which this server cannot empty/, /get the user's go-ahead/,
+      /Nothing is ever deleted for good/, /zotero_undo reverses/, /Do not write them yourself/, /asked the app to wait/]) {
       assert.match(instructions, rule);
     }
     const { tools } = await client.listTools();
@@ -66,6 +66,19 @@ test("the server says once what holds for every tool", async () => {
     assert.ok([...libraryNotes][0]!.length < 110, "and briefly, because the rule is in the instructions");
   } finally {
     await close();
+  }
+});
+
+test("the instructions are short however the server is set up", () => {
+  // A host may cut instructions that run long, and every conversation carries them
+  const libraries = ["all", ["222"]] as const;
+  for (const readOnly of [false, true]) {
+    for (const changesAtStart of [false, true]) {
+      for (const which of libraries) {
+        const said = instructionsFor({ readOnly, changesAtStart, libraries: which === "all" ? "all" : [...which] });
+        assert.ok(said.length < INSTRUCTIONS_LIMIT, `${said.length} characters with readOnly ${readOnly}, changesAtStart ${changesAtStart}, libraries ${JSON.stringify(which)}`);
+      }
+    }
   }
 });
 

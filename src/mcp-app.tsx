@@ -14,7 +14,7 @@ import {
 import "./styles/base.css";
 import "./styles/app.css";
 
-const mcpApp = new App({ name: "Zotero Library", version: "1.22.0" });
+const mcpApp = new App({ name: "Zotero Library", version: "1.22.1" });
 // Ten to a page keeps the view a comfortable height inside a chat
 const PAGE_SIZE = 10;
 
