@@ -13,7 +13,8 @@ interface Status {
   ok: boolean; message: string; app: { name: string; version: string };
   account?: { userID: string; username: string };
   permissions?: { read: boolean; write: boolean; notes: boolean; files: boolean };
-  libraries: { library: string; type: string; name: string; configured: boolean; default: boolean; read: boolean; write: boolean }[];
+  libraries: { library: string; type: string; name: string; configured: boolean; default: boolean; read: boolean; write: boolean; keyAllowsWrite: boolean; additions: boolean; changes: boolean }[];
+  writing: { readOnly: boolean; libraries: "all" | string[]; changesAtStart: boolean; said: string };
   undo: { recording: boolean; file?: string; changes?: number };
   problems: string[];
 }
@@ -71,7 +72,9 @@ test("the server says once what holds for every tool", async () => {
 test("every tool has a title whose first word says whether it reads or writes", async () => {
   const { client, close } = await startHarness([]);
   try {
-    const { tools } = await client.listTools();
+    // The tools a host offers the model; the view's own switch is not one of them
+    const tools = (await client.listTools()).tools.filter(t => (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility?.includes("model") !== false);
+    assert.equal(tools.length, 32);
     const titles = tools.map(t => t.title ?? "");
     assert.equal(new Set(titles).size, tools.length, "no two tools share a title");
     for (const tool of tools) {
@@ -99,13 +102,14 @@ test("status reports the account, each library with what may be done in it, and 
   assert.deepEqual(data.account, { userID: "111", username: "ada" });
   assert.deepEqual(data.permissions, { read: true, write: true, notes: true, files: true });
   assert.deepEqual(data.libraries, [
-    { library: "user", type: "user", name: "My Library", configured: true, default: true, read: true, write: true },
-    { library: "222", type: "group", name: "Reading Group", configured: true, default: false, read: true, write: true },
-    { library: "333", type: "group", name: "Closed Group", configured: false, default: false, read: true, write: false },
-    { library: "444", type: "group", name: "My Own Group", configured: false, default: false, read: true, write: true },
+    { library: "user", type: "user", name: "My Library", configured: true, default: true, read: true, write: true, keyAllowsWrite: true, additions: true, changes: true },
+    { library: "222", type: "group", name: "Reading Group", configured: true, default: false, read: true, write: true, keyAllowsWrite: true, additions: true, changes: true },
+    { library: "333", type: "group", name: "Closed Group", configured: false, default: false, read: true, write: false, keyAllowsWrite: false, additions: false, changes: false },
+    { library: "444", type: "group", name: "My Own Group", configured: false, default: false, read: true, write: true, keyAllowsWrite: true, additions: true, changes: true },
   ], "a group that only its admins may change is not writable for a member");
+  assert.deepEqual(data.writing, { readOnly: false, libraries: "all", changesAtStart: true, said: "This server may add to, change and remove from every library the key allows (ZOTERO_ALLOW_CHANGES=1). The user can switch either off for a library in the Zotero view." });
   assert.deepEqual(data.undo, { recording: true, file: changeLog, changes: 0 });
-  assert.equal(data.message, "Zotero is reachable as ada. The key can read 4 libraries and change 3 libraries. Changes are recorded for undo (0 so far).");
+  assert.equal(data.message, "Zotero is reachable as ada. The key can read 4 libraries and change 3 libraries. This server may add to, change and remove from every library the key allows (ZOTERO_ALLOW_CHANGES=1). The user can switch either off for a library in the Zotero view. Changes are recorded for undo (0 so far).");
   assert.deepEqual(calls.map(c => c.url.pathname), ["/keys/current", "/users/111/groups"]);
   assert.ok(calls.every(c => c.headers.get("Zotero-API-Key") === "test-key-not-real"));
 });
@@ -147,5 +151,54 @@ test("status says when Zotero has asked the app to wait, and when undo is off", 
 
   const off = await status([{ match: on("GET", "/keys/current"), reply: keyInfo() }, { match: on("GET", "/users/111/groups"), reply: [] }], { ZOTERO_CHANGE_LOG: "off" });
   assert.deepEqual(off.data.undo, { recording: false });
-  assert.equal(off.data.message, "Zotero is reachable as ada. The key can read 1 library and change it. Undo is off (ZOTERO_CHANGE_LOG=off): changes are made without a record.");
+  assert.equal(off.data.message, "Zotero is reachable as ada. The key can read 1 library and change it. This server may add to, change and remove from every library the key allows (ZOTERO_ALLOW_CHANGES=1). The user can switch either off for a library in the Zotero view. Undo is off (ZOTERO_CHANGE_LOG=off): changes are made without a record.");
+});
+
+test("status says what is switched on in each library, which libraries the settings leave out, and names a setting that does not fit the key", async () => {
+  const routes: Route[] = [
+    { match: on("GET", "/keys/current"), reply: keyInfo() },
+    { match: on("GET", "/users/111/groups"), reply: [group(222, "Reading Group"), group(333, "Closed Group", { libraryEditing: "admins" })] },
+  ];
+  // Nothing set: every library the key allows may be added to, and changing waits for the user's switch
+  const asItStarts = await status(routes, { ZOTERO_ALLOW_CHANGES: undefined });
+  assert.deepEqual([asItStarts.data.ok, asItStarts.data.problems], [true, []]);
+  assert.deepEqual(asItStarts.data.libraries.map(l => [l.library, l.write, l.additions, l.changes]), [["user", true, true, false], ["222", true, true, false], ["333", false, false, false]]);
+  const said = "This server may add to every library the key allows. Changing or removing what is already there is off until the user switches it on for a library in the Zotero view, and goes off again when the server starts again.";
+  assert.deepEqual(asItStarts.data.writing, { readOnly: false, libraries: "all", changesAtStart: false, said });
+  assert.equal(asItStarts.data.message, `Zotero is reachable as ada. The key can read 3 libraries and change 2 libraries. ${said} Changes are recorded for undo (0 so far).`);
+
+  // What the user has switched in the view is reported until the server starts again
+  const harness = await startHarness(routes, { ZOTERO_ALLOW_CHANGES: undefined });
+  try {
+    await harness.client.callTool({ name: "zotero_allow", arguments: { changes: true, library: "222" } });
+    await harness.client.callTool({ name: "zotero_allow", arguments: { additions: false } });
+    const now = jsonOf<Status>(await harness.client.callTool({ name: "zotero_status", arguments: {} }));
+    assert.deepEqual(now.libraries.map(l => [l.library, l.additions, l.changes]), [["user", false, false], ["222", true, true], ["333", false, false]]);
+    assert.equal(now.message, `Zotero is reachable as ada. The key can read 3 libraries and change 2 libraries. ${said} ` +
+      "Switched by the user for now: changes and removals are on for “Reading Group” (group 222); additions are off for “My Library”. Changes are recorded for undo (0 so far).");
+  } finally {
+    await harness.close();
+  }
+
+  // A list: only the libraries on it, by name
+  const listed = await status(routes, { ZOTERO_WRITE_LIBRARIES: "user", ZOTERO_ALLOW_CHANGES: undefined });
+  assert.deepEqual(listed.data.libraries.map(l => [l.write, l.additions, l.keyAllowsWrite]), [[true, true, true], [false, false, true], [false, false, false]]);
+  assert.equal(listed.data.writing.said, "This server may add to only “My Library” (ZOTERO_WRITE_LIBRARIES). " +
+    "Changing or removing what is already there is off until the user switches it on for a library in the Zotero view, and goes off again when the server starts again.");
+  assert.equal(listed.data.ok, true);
+
+  // A list that names what the key cannot change, what it cannot reach, and what is not a library
+  const odd = await status(routes, { ZOTERO_WRITE_LIBRARIES: "222,333,999,the reading group" });
+  assert.equal(odd.data.ok, false);
+  assert.deepEqual(odd.data.problems, [
+    "ZOTERO_WRITE_LIBRARIES names “the reading group”, which is not \"user\", \"all\" or a group's number. It was left out.",
+    "ZOTERO_WRITE_LIBRARIES names “Closed Group” (group 333), but the key may not change it. Allow that at zotero.org/settings/keys, or take it off the list.",
+    "ZOTERO_WRITE_LIBRARIES names group 999, which this key cannot reach.",
+  ]);
+  assert.deepEqual(odd.data.libraries.map(l => [l.library, l.write]), [["user", false], ["222", true], ["333", false]]);
+
+  // Read only: nothing may be changed, whatever the key and the list say
+  const readOnly = await status(routes, { ZOTERO_READ_ONLY: "1" });
+  assert.deepEqual([readOnly.data.ok, readOnly.data.libraries.map(l => l.write), readOnly.data.libraries.map(l => l.keyAllowsWrite)], [true, [false, false, false], [true, true, false]]);
+  assert.deepEqual(readOnly.data.writing, { readOnly: true, libraries: [], changesAtStart: true, said: "This server is set to read only (ZOTERO_READ_ONLY=1), so it changes nothing in Zotero." });
 });

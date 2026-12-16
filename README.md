@@ -86,6 +86,9 @@ ZOTERO_GROUP_IDS=9876543,5555555     # optional
 ZOTERO_DEFAULT_LIBRARY=user          # or a group ID
 MCP_AUTH_TOKEN=                      # optional; see "Who can reach the server"
 ZOTERO_CHANGE_LOG=                   # optional; see "Undo"
+ZOTERO_WRITE_LIBRARIES=              # optional; see "What the app may change"
+ZOTERO_ALLOW_CHANGES=                # optional; see "What the app may change"
+ZOTERO_READ_ONLY=                    # optional; see "What the app may change"
 ```
 
 ### 3. Install + run
@@ -116,6 +119,41 @@ The server can read and change your library, so over HTTP it is closed by defaul
 | set (16 characters or more) | Any computer, but every request to `/mcp` and `/api` must carry the secret, as `Authorization: Bearer <secret>` or `?key=<secret>` |
 
 `/health` answers without the secret and says only that the server is running. The stdio mode used by Claude Desktop is not affected.
+
+## What the app may change
+
+Your API key decides what Zotero allows. Within that, the app tells two kinds of change apart, and treats them differently in every library, your personal one and each group:
+
+| Kind | What it covers | When the server starts |
+|---|---|---|
+| **Additions** | New items, notes, tags and collections; putting items into a collection; adding to the end of a note; restoring from the trash | On |
+| **Changes and removals** | Editing an item's fields (`zotero_update_item`); renaming or moving a collection; renaming, removing or deleting tags; taking items out of a collection; replacing a note; moving anything to the trash | Off |
+
+Two switches at the top of the view, **Additions** and **Changes and removals**, turn each on or off for the library that is open. They are yours to work: the tool behind them is marked for the view only, so Claude is not offered it, and when Claude is asked to change something that is switched off it says so and can show you the view. A switch stays as you set it until the server starts again (in Claude Desktop, until you quit and reopen it), and then goes back to the table above. The switches hold for the view's own buttons too, which are hidden while their kind of change is off.
+
+Reading is never affected: every library the key can read can still be searched, read, cited and exported.
+
+Three settings draw the outer limits. All are optional.
+
+| Setting | Value | What it does |
+|---|---|---|
+| `ZOTERO_WRITE_LIBRARIES` | not set, or `all` | Every library the key allows can be added to, and has the two switches |
+| | `user,225470` | Only the libraries listed (`user` for your personal library, and group numbers). The others are read only, with no switches |
+| `ZOTERO_ALLOW_CHANGES` | not set, or `0` | Changes and removals start switched off |
+| | `1` | They start switched on. For a client that shows no view, where there is nothing to switch them on with |
+| `ZOTERO_READ_ONLY` | not set | The app may make changes, except over HTTP with `MCP_AUTH_TOKEN` set, where other computers can reach the server: there it is read only |
+| | `1` | Read only: the tools that change a library are not offered at all, so Claude never lists them, and the view has no switches |
+| | `0` | The app may make changes, also where other computers can reach the server |
+
+- A tool whose kind of change is off refuses before it asks Zotero for anything, and says which switch or setting would allow it. A preview is refused too, because it would promise a change that cannot be made yet.
+- A move between collections takes the item out of one, so it needs **Changes and removals**; neither half is done without it.
+- `zotero_undo` works whatever is switched off, and in a library that has been taken off the list, because it only puts back what the app itself changed. Undoing an undo makes the first change again, so that needs the switch for its kind. A read-only server has no undo.
+- A read-only server keeps the 15 tools that read and the two that show things in the Zotero program. The view opens without its editing controls.
+- A setting that cannot be understood falls on the careful side: a name on the list that is not a library is left out, and a switch setting that is neither on nor off counts as the careful one. `zotero_status` reports this, and says for each library whether additions and changes are on now.
+- On a server that several people reach, a switch is the server's, not one person's: it holds for everyone until the server starts again.
+- Start the server again after changing a setting. In Claude Desktop that means quitting and reopening it.
+
+These limits are this app's own. They do not change what the key itself may do: for that, make a key with narrower permissions at [zotero.org/settings/keys](https://www.zotero.org/settings/keys).
 
 ## Undo
 
@@ -170,7 +208,7 @@ Each item with a DOI has a "Full text" link that sends the reader to a copy thro
 
 ## Deploy to Render
 
-`render.yaml` is included. Push to a Git repo, create a new Web Service from the repo, and set the `ZOTERO_*` values and `MCP_AUTH_TOKEN` in the Render dashboard. On Render the server refuses to start without `MCP_AUTH_TOKEN`. Never put these values in `render.yaml` or commit `.env`.
+`render.yaml` is included. Push to a Git repo, create a new Web Service from the repo, and set the `ZOTERO_*` values and `MCP_AUTH_TOKEN` in the Render dashboard. On Render the server refuses to start without `MCP_AUTH_TOKEN`. A server set up this way is read only; set `ZOTERO_READ_ONLY=0` there if it should change your library, and `ZOTERO_WRITE_LIBRARIES` to say which libraries. Never put these values in `render.yaml` or commit `.env`.
 
 ## Usage patterns
 
@@ -285,13 +323,13 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 ## Checking your work
 
 ```bash
-npm test                          # 257 tests; none of them contacts Zotero or a lookup service
+npm test                          # 272 tests; none of them contacts Zotero or a lookup service
 npm run build && npm run preview  # writes dist/preview/index.html
 ```
 
 On GitHub the same three commands run on every pull request, on Node 22 and 24, and Dependabot proposes dependency updates once a week.
 
-The preview page shows the view with a made-up library, so layout and colours can be checked in a browser without Claude or a Zotero account. Add `#dark` to its address for the dark theme. Nothing is saved.
+The preview page shows the view with a made-up library, so layout and colours can be checked in a browser without Claude or a Zotero account. Add `#dark` to its address for the dark theme, `#changes` to start with changes and removals switched on, `#group` to open a library the settings leave out, and `#readonly` for a server that changes nothing. Nothing is saved.
 
 The app uses version 2 of the MCP SDK (`@modelcontextprotocol/server`, `/node`, `/express`, and `/client` for the tests) and of the MCP Apps kit, with zod 4 and Express 5.
 
@@ -310,6 +348,7 @@ zotero-mcp-app/
 ├── export.ts            # export formats, and joining the pages of a long export
 ├── full-text.ts         # where "Full text" links go (LibKey, or a library's link resolver)
 ├── lookup.ts            # finds a work's details from a DOI, ISBN or PubMed ID
+├── write-limits.ts      # what the app may change: the settings, and the two kinds of change
 ├── duplicates.ts        # the rules for telling likely duplicates, as in Zotero's Duplicate Items view
 ├── notes.ts             # notes and reader annotations as a tool returns them, links into the Zotero program, and how text is added to a note or put in its place
 ├── passages.ts          # finds where a search's words occur in a file's text, and cuts out the passages around them

@@ -23,6 +23,44 @@ h1, h2, h3 { font-weight: 500; }
   background: var(--oa-accent); color: var(--oa-accent-on);
 }
 .brand-note { margin-left: auto; font-size: 0.75rem; line-height: 1rem; color: var(--oa-text-muted); }
+/* A library the app may not change: said beside its name, and once above the list */
+.read-only-mark {
+  font-family: var(--oa-font-mono); font-size: 0.6875rem; font-weight: 500; line-height: 1rem;
+  letter-spacing: 0.08em; text-transform: uppercase;
+  padding: 2px 8px; border-radius: var(--oa-radius-sm);
+  border: 1px solid var(--oa-border); color: var(--oa-text-secondary);
+}
+.read-only-note { margin: 0 0 12px; font-size: 0.8125rem; line-height: 1.25rem; color: var(--oa-text-secondary); }
+
+/* What may be changed in the library: two switches the user works by hand */
+.switch-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px;
+  margin: -2px 0 12px; padding: 7px 10px; border: 1px solid var(--oa-border); border-radius: var(--oa-radius);
+  background: var(--oa-surface);
+}
+.switch-bar-label { font-size: 0.75rem; font-weight: 500; line-height: 1rem; color: var(--oa-text-strong); }
+.switch-bar-note { margin-left: auto; font-size: 0.75rem; line-height: 1rem; color: var(--oa-text-secondary); }
+.switch {
+  display: inline-flex; align-items: center; gap: 7px; padding: 3px 4px; border: 0; border-radius: var(--oa-radius);
+  background: none; font-size: 0.8125rem; line-height: 1.25rem; color: var(--oa-text); cursor: pointer;
+}
+.switch:disabled { cursor: default; opacity: 0.6; }
+.switch-track {
+  position: relative; flex: none; width: 30px; height: 16px; border-radius: 8px;
+  border: 1px solid var(--oa-border-strong); background: var(--oa-surface);
+}
+.switch-thumb {
+  position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%;
+  background: var(--oa-text-secondary); transition: left 0.12s;
+}
+.switch.is-on .switch-track { border-color: var(--oa-accent); background: var(--oa-accent); }
+.switch.is-on .switch-thumb { left: 16px; background: var(--oa-accent-on); }
+.switch-state {
+  min-width: 1.75rem; font-family: var(--oa-font-mono); font-size: 0.6875rem; font-weight: 500; line-height: 1rem;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--oa-text-secondary);
+}
+.switch.is-on .switch-state { color: var(--oa-accent); }
+@media (max-width: 640px) { .switch-bar-note { margin-left: 0; flex-basis: 100%; } }
 
 /* ---------- Layout ---------- */
 .layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 16px; align-items: start; }

@@ -21,9 +21,13 @@ async function withServer(
 
 const record = (key: string, data: Record<string, unknown>, version = 5) => ({ key, version, data: { key, ...data }, meta: { numChildren: 0 } });
 
-test("the server lists its thirty-two tools, says which only read, and registers the view", async () => {
+test("the server lists its thirty-two tools and the view's own switch, says which only read, and registers the view", async () => {
   await withServer([], async ({ client }) => {
-    const { tools } = await client.listTools();
+    const all = (await client.listTools()).tools;
+    // One tool is marked for the view only, so a host does not offer it to the model: the switch for what may be changed
+    const forModel = (t: (typeof all)[number]): boolean => (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility?.includes("model") !== false;
+    assert.deepEqual(all.filter(t => !forModel(t)).map(t => t.name), ["zotero_allow"]);
+    const tools = all.filter(forModel);
     assert.deepEqual(tools.map(t => t.name).sort(), [
       "zotero_add_by_identifier", "zotero_add_collection", "zotero_add_note", "zotero_add_tags", "zotero_cite", "zotero_create_item", "zotero_delete_tags", "zotero_edit_note", "zotero_export", "zotero_get_fulltext", "zotero_get_item", "zotero_get_notes",
       "zotero_get_template", "zotero_list_changes", "zotero_list_collections", "zotero_list_duplicates", "zotero_list_libraries", "zotero_list_tags", "zotero_move_items", "zotero_open",
