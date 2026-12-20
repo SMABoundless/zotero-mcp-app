@@ -138,7 +138,7 @@ Three settings draw the outer limits. All are optional.
 | Setting | Value | What it does |
 |---|---|---|
 | `ZOTERO_WRITE_LIBRARIES` | not set, or `all` | Every library the key allows can be added to, and has the two switches |
-| | `user,225470` | Only the libraries listed (`user` for your personal library, and group numbers). The others are read only, with no switches |
+| | `user,1234567` | Only the libraries listed (`user` for your personal library, and group numbers). The others are read only, with no switches |
 | `ZOTERO_ALLOW_CHANGES` | not set, or `0` | Changes and removals start switched off |
 | | `1` | They start switched on. For a client that shows no view, where there is nothing to switch them on with |
 | `ZOTERO_READ_ONLY` | not set | The app may make changes, except over HTTP with `MCP_AUTH_TOKEN` set, where other computers can reach the server: there it is read only |
@@ -363,5 +363,11 @@ zotero-mcp-app/
 ├── scripts/preview.ts   # the preview page
 ├── test/                # contrast, helpers, server, access and end-to-end tests
 ├── render.yaml
+├── LICENSE
+├── SECURITY.md
 └── .env.example
 ```
+
+## License
+
+MIT; see [LICENSE](LICENSE). The bundled fonts (Fraunces, Inter, JetBrains Mono) are under the SIL Open Font License; see `src/fonts/`.
