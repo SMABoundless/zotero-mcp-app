@@ -1,11 +1,12 @@
 # Describes the Zotero MCP App for GitHub's "Cite this repository" and for
-# Zenodo. Keep `version` in step with package.json, and add `doi:` once
-# Zenodo has minted one.
+# Zenodo. Keep `version` in step with package.json. The DOI is Zenodo's
+# concept DOI, which always resolves to the latest release.
 cff-version: 1.2.0
 message: "If this app helped your research, please cite it as below."
 type: software
 title: Zotero MCP App
 version: "1.22.1"
+doi: 10.5281/zenodo.25474341
 authors:
   - family-names: Adams
     given-names: Steven M.
