@@ -1,0 +1,30 @@
+# Describes the Zotero MCP App for GitHub's "Cite this repository" and for
+# Zenodo. Keep `version` in step with package.json, and add `doi:` once
+# Zenodo has minted one.
+cff-version: 1.2.0
+message: "If this app helped your research, please cite it as below."
+type: software
+title: Zotero MCP App
+version: "1.22.1"
+authors:
+  - family-names: Adams
+    given-names: Steven M.
+    affiliation: Northwestern University Libraries
+    orcid: "https://orcid.org/0000-0001-6443-7699"
+repository-code: "https://github.com/SMABoundless/zotero-mcp-app"
+license: MIT
+abstract: >-
+  An MCP server for Zotero libraries, through the Zotero Web API, with
+  interactive views for hosts that support MCP Apps. It searches and reads
+  personal and group libraries, including notes, PDF annotations and indexed
+  full text, formats citations and bibliographies, and adds and edits items,
+  notes, tags and collections, with trash, restore and undo, and with changes
+  and removals behind switches the user controls.
+keywords:
+  - Zotero
+  - reference management
+  - citations
+  - bibliography
+  - libraries
+  - Model Context Protocol
+  - MCP Apps
