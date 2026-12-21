@@ -1,5 +1,7 @@
 # Zotero Library MCP App
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25474341.svg)](https://doi.org/10.5281/zenodo.25474341)
+
 An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](https://www.zotero.org/support/dev/web_api/v3/start). Browse collections, search items, read abstracts and notes, extract full-text from PDF attachments, and add new items — all from chat.
 
 ## Features
@@ -367,6 +369,10 @@ zotero-mcp-app/
 ├── SECURITY.md
 └── .env.example
 ```
+
+## Citing
+
+To cite the app, use the DOI [10.5281/zenodo.25474341](https://doi.org/10.5281/zenodo.25474341), which always resolves to the latest release; each release on [Zenodo](https://doi.org/10.5281/zenodo.25474341) also has a DOI of its own. GitHub's "Cite this repository" button gives the same record from [CITATION.cff](CITATION.cff).
 
 ## License
 
