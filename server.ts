@@ -28,7 +28,7 @@ const APP_DIR = import.meta.dirname.endsWith("dist") ? path.dirname(import.meta.
 const ZOTERO_API    = "https://api.zotero.org";
 const RESOURCE_URI  = "ui://zotero-library/mcp-app.html";
 export const APP_NAME    = "Zotero Library";
-export const APP_VERSION = "1.22.1";
+export const APP_VERSION = "1.22.2";
 
 // What the server says about changing things, which depends on its settings (write-limits.ts).
 // Each part is the rule only: what a tool covers, and what to do when one is refused, is in
