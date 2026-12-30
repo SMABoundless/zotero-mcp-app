@@ -1,8 +1,9 @@
 // What the tools say when the connection fails, or the reply cannot be read.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { reached } from "../failures.js";
 import { lookup } from "../lookup.js";
+import { REQUEST_TIMEOUT_MS } from "../rate-limit.js";
 import { jsonOf, startHarness } from "./helpers/harness.js";
 
 type Fetch = typeof fetch;
@@ -20,6 +21,37 @@ const cutOff: Fetch = (async () => new Response(new ReadableStream({
 
 /** A web page, with a status that says all is well. */
 const page: Fetch = (async () => new Response("<html><body>Down for maintenance</body></html>", { headers: { "content-type": "text/html" } })) as Fetch;
+
+/** Makes every time limit run out at once; returns the limits that were asked for. */
+function shortenLimits(t: TestContext): number[] {
+  const asked: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    asked.push(ms);
+    // An ordinary timer, because the real one does not keep Node running, and
+    // with no connection open nothing else here would
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), 20);
+    return controller.signal;
+  });
+  return asked;
+}
+
+/** Fails as `fetch` does when its time runs out; without a time limit it would wait for ever, so that fails the test. */
+const untilAborted = (signal: AbortSignal | null | undefined): Promise<never> => new Promise((_, reject) => {
+  if (!signal) return reject(new Error("the request was sent without a time limit"));
+  signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+});
+
+/** Zotero takes the request and never answers. */
+const silent: Fetch = ((_input, init) => untilAborted(init?.signal)) as Fetch;
+
+/** Zotero answers, sends the start of the reply, and stops. */
+const stalled: Fetch = (async (_input, init) => new Response(new ReadableStream({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode('{"a":['));
+    untilAborted(init?.signal).catch(reason => controller.error(reason));
+  },
+}), { headers: { "content-type": "application/json" } })) as Fetch;
 
 type Result = { error?: string; message?: string };
 const UNSURE = "so the change may or may not have been made. Check the library before trying again.";
@@ -61,9 +93,21 @@ test("a failed change says whether it may have been made", async () => {
   assert.equal(await add(page), `${UNREADABLE}, ${UNSURE}`);
 });
 
+test("Zotero has 30 seconds to answer, the whole reply included, and a change that ran out of time may have been made", async t => {
+  const asked = shortenLimits(t);
+  assert.equal(REQUEST_TIMEOUT_MS, 30_000);
+  for (const slow of [silent, stalled]) {
+    assert.equal(await errorOf(slow, "zotero_search", { query: "cats" }), "Zotero did not answer within 30 seconds. Try again shortly.");
+    assert.equal(await errorOf(slow, "zotero_get_template", {}), "Zotero did not answer within 30 seconds. Try again shortly.");
+    assert.equal(await errorOf(slow, "zotero_add_collection", { name: "Cats" }), `Zotero did not answer within 30 seconds, ${UNSURE}`);
+  }
+  // One try each: a change sent twice could be made twice
+  assert.deepEqual(asked, Array(6).fill(REQUEST_TIMEOUT_MS));
+});
+
 test("an error that already says what happened is left as it is", async () => {
   const busy = new Error("Zotero asked this app to wait");
-  await assert.rejects(reached(Promise.reject(busy), { service: "Zotero", changes: true }), e => e === busy);
+  await assert.rejects(reached(Promise.reject(busy), { service: "Zotero", changes: true, limitMs: 1 }), e => e === busy);
 });
 
 test("a lookup names the site that failed", async t => {

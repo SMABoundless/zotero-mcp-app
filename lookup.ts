@@ -224,14 +224,9 @@ export const titleKey = (title: string): string => title.toLowerCase().replace(/
 
 /** The status and text of a reply. A failure is explained, with the site named: there are several. */
 async function ask(url: string, headers: Record<string, string> = {}): Promise<{ status: number; text: string }> {
-  const sent = { service: new URL(url).hostname, changes: false };
-  try {
-    const res = await reached(fetch(url, { headers: { ...headers, "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) }), sent);
-    return { status: res.status, text: await replyText(res, sent) };
-  } catch (e) {
-    if (e instanceof Error && e.name === "TimeoutError") throw new Error(`${sent.service} did not answer within ${TIMEOUT_MS / 1000} seconds. Try again shortly.`, { cause: e });
-    throw e;
-  }
+  const sent = { service: new URL(url).hostname, changes: false, limitMs: TIMEOUT_MS };
+  const res = await reached(fetch(url, { headers: { ...headers, "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) }), sent);
+  return { status: res.status, text: await replyText(res, sent) };
 }
 
 async function getJson(url: string, accept = "application/json"): Promise<{ status: number; body: unknown }> {
