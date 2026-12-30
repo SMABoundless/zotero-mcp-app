@@ -7,6 +7,7 @@ import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { reached, replyJson, replyText, toZotero, unreadable } from "./failures.js";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
 import { appendChange, changeLogPath, checkWritable, describeSteps, lastUndoable, newChangeId, onCollection, planUndo, readChanges, statuses, type Change, type ChangeStatus, type Step, type TagRef } from "./changes.js";
 import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
@@ -359,20 +360,24 @@ async function zoteroFetch(
     ...(opts.extraHeaders ?? {}),
   };
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await zoteroPacer.fetch(url, {
+  const sent = toZotero(opts.method);
+  const res = await reached(zoteroPacer.fetch(url, {
     method:  opts.method ?? "GET",
     headers,
     body:    opts.body === undefined ? undefined : JSON.stringify(opts.body),
-  });
+  }), sent);
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new Error(`Zotero API ${res.status} ${res.statusText}: ${text.slice(0, 300)}`);
   }
   // A successful change is answered with no content at all, whatever its headers say
-  const text = res.status === 204 ? "" : await res.text();
+  const text = res.status === 204 ? "" : await replyText(res, sent);
+  if (!text.trim()) return { res, body: text };
   const ct = res.headers.get("content-type") ?? "";
-  const body = ct.includes("json") && text.trim() ? JSON.parse(text) : text;
-  return { res, body };
+  if (ct.includes("json")) return { res, body: replyJson(text, sent) };
+  // Only a request that names a format, such as RIS or a bibliography, is answered with anything but JSON
+  if (!opts.query?.format) throw unreadable(sent);
+  return { res, body: text };
 }
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
@@ -433,11 +438,12 @@ export function noteSnippet(html: string): string {
 
 /** A request to Zotero that is not about one library, such as what the API key may do. */
 async function zoteroGet(endpoint: string): Promise<unknown> {
-  const res = await zoteroPacer.fetch(`${ZOTERO_API}${endpoint}`, {
+  const sent = toZotero();
+  const res = await reached(zoteroPacer.fetch(`${ZOTERO_API}${endpoint}`, {
     headers: { "Zotero-API-Key": requireEnv("ZOTERO_API_KEY"), "Zotero-API-Version": "3" },
-  });
+  }), sent);
   if (!res.ok) throw new Error(`Zotero API ${res.status} ${res.statusText}: ${(await res.text().catch(() => "")).slice(0, 300)}`);
-  return res.json();
+  return replyJson(await replyText(res, sent), sent);
 }
 
 export interface StatusLibrary {
@@ -1801,9 +1807,10 @@ export async function createItems(
 
 export async function getItemTemplate(itemType: string): Promise<Record<string, unknown>> {
   const url = `${ZOTERO_API}/items/new?itemType=${encodeURIComponent(itemType)}`;
-  const res = await zoteroPacer.fetch(url, { headers: { "Zotero-API-Version": "3" } });
+  const sent = toZotero();
+  const res = await reached(zoteroPacer.fetch(url, { headers: { "Zotero-API-Version": "3" } }), sent);
   if (!res.ok) throw new Error(`Template fetch failed: ${res.status}`);
-  return await res.json() as Record<string, unknown>;
+  return replyJson(await replyText(res, sent), sent) as Record<string, unknown>;
 }
 
 // ── Showing things in the Zotero program ──────────────────────────────────────
@@ -1925,8 +1932,10 @@ export async function openInZotero(libInput: LibraryInput | undefined, input: { 
 
 /** Zotero's own account of its item types: public, the same for every library, and asked for without the key. */
 async function schemaGet<T>(path: string): Promise<{ status: number; body: T | string }> {
-  const res = await zoteroPacer.fetch(`${ZOTERO_API}${path}`, { headers: { "Zotero-API-Version": "3" } });
-  const text = await res.text();
+  const sent = toZotero();
+  const res = await reached(zoteroPacer.fetch(`${ZOTERO_API}${path}`, { headers: { "Zotero-API-Version": "3" } }), sent);
+  const text = await replyText(res, sent);
+  if (res.ok) return { status: res.status, body: replyJson(text, sent) as T };
   try { return { status: res.status, body: JSON.parse(text) as T }; } catch { return { status: res.status, body: text }; }
 }
 
