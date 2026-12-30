@@ -52,6 +52,8 @@ export interface Change {
   undoes?: string;
   /** For an undo: true when part of that change could not be reversed */
   partial?: boolean;
+  /** For an undo: true when it stopped partway, so that it is still to be finished. Always `partial` too. */
+  interrupted?: boolean;
 }
 
 export type ChangeStatus = "in effect" | "undone" | "partly undone";
@@ -124,7 +126,8 @@ export function newChangeId(now = Date.now(), random = Math.random()): string {
 /**
  * Whether each change still stands. A change is undone when an undo of it
  * stands; an undo that was itself undone no longer counts, which is how a
- * change is put back.
+ * change is put back. An undo that stopped partway counts only until the change
+ * is undone again: the later undo takes over what it had done (unfinishedUndo).
  */
 export function statuses(changes: Change[]): Map<string, ChangeStatus> {
   const undosOf = new Map<string, Change[]>();
@@ -134,16 +137,27 @@ export function statuses(changes: Change[]): Map<string, ChangeStatus> {
   const out = new Map<string, ChangeStatus>();
   // An undo always comes after what it reverses, so the newest are settled first
   for (const c of [...changes].reverse()) {
-    const standing = (undosOf.get(c.id) ?? []).filter(u => out.get(u.id) === "in effect");
+    const undos = undosOf.get(c.id) ?? [];
+    const standing = undos.filter((u, i) => out.get(u.id) === "in effect" && !(u.interrupted && i < undos.length - 1));
     out.set(c.id, standing.length === 0 ? "in effect" : standing.some(u => !u.partial) ? "undone" : "partly undone");
   }
   return out;
 }
 
-/** The change a plain "undo" reverses: the newest one that still stands and is not itself an undo. */
+/** The undo of this change that stopped partway and has yet to be finished, if there is one. */
+export function unfinishedUndo(changes: Change[], id: string, status = statuses(changes)): Change | undefined {
+  const last = [...changes].reverse().find(c => c.undoes === id);
+  return last?.interrupted && status.get(last.id) === "in effect" ? last : undefined;
+}
+
+/**
+ * The change a plain "undo" reverses: the newest one that still stands and is
+ * not itself an undo. One whose undo stopped partway still stands, so that
+ * asking again finishes it and does not go on to the change before it.
+ */
 export function lastUndoable(changes: Change[]): Change | undefined {
   const status = statuses(changes);
-  return [...changes].reverse().find(c => !c.undoes && status.get(c.id) === "in effect");
+  return [...changes].reverse().find(c => !c.undoes && (status.get(c.id) === "in effect" || !!unfinishedUndo(changes, c.id, status)));
 }
 
 // ── Reversing one step ────────────────────────────────────────────────────────

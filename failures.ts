@@ -22,6 +22,17 @@ export interface Sent {
 /** What was sent to Zotero, as these messages need it. */
 export const toZotero = (method = "GET"): Sent => ({ service: "Zotero", changes: method.toUpperCase() !== "GET", limitMs: REQUEST_TIMEOUT_MS });
 
+/**
+ * A change was sent, and whether it was made is not known. It has to be told
+ * apart from a change that was refused or never sent: this one may need undoing.
+ */
+export class Unconfirmed extends Error {
+  constructor(/** What went wrong, without the advice that follows it in the message */ readonly what: string, options?: ErrorOptions) {
+    super(`${what}, ${PERHAPS_CHANGED}`, options);
+    this.name = "Unconfirmed";
+  }
+}
+
 const causeCode = (e: unknown): string | undefined => {
   const code = e instanceof Error ? (e.cause as { code?: unknown } | undefined)?.code : undefined;
   return typeof code === "string" ? code : undefined;
@@ -30,14 +41,15 @@ const causeCode = (e: unknown): string | undefined => {
 /** The error to throw when `fetch` failed, the connection closed partway through the reply, or time ran out. */
 function explain(e: unknown, { service, changes, limitMs }: Sent, replyBegun: boolean): unknown {
   if (e instanceof Error && e.name === "TimeoutError") {
-    return new Error(`${service} did not answer within ${limitMs / 1000} seconds${changes ? `, ${PERHAPS_CHANGED}` : ". Try again shortly."}`, { cause: e });
+    const what = `${service} did not answer within ${limitMs / 1000} seconds`;
+    return changes ? new Unconfirmed(what, { cause: e }) : new Error(`${what}. Try again shortly.`, { cause: e });
   }
   // Not from the connection: a refusal by the pacer (rate-limit.ts), which already says what happened
   if (!(e instanceof TypeError)) return e;
   const code = causeCode(e);
   const why = code ? ` (${code})` : "";
   if (changes && (replyBegun || !code || !NEVER_SENT.has(code))) {
-    return new Error(`The connection to ${service} failed${why} before the change was confirmed, ${PERHAPS_CHANGED}`, { cause: e });
+    return new Unconfirmed(`The connection to ${service} failed${why} before the change was confirmed`, { cause: e });
   }
   if (replyBegun) return new Error(`The connection to ${service} closed before the whole reply arrived. Try again shortly.`, { cause: e });
   return new Error(`Could not reach ${service}${why}${changes ? ", so this request was not carried out" : ""}. Check the network connection and try again.`, { cause: e });
@@ -63,9 +75,8 @@ export async function replyText(res: Response, sent: Sent): Promise<string> {
 
 /** The error to throw when a reply that reports success is not what was asked for, such as a web page. */
 export function unreadable({ service, changes }: Sent): Error {
-  return new Error(changes
-    ? `${service} sent a reply that could not be read, ${PERHAPS_CHANGED}`
-    : `${service} sent a reply that could not be read. It may be down for maintenance; try again shortly.`);
+  const what = `${service} sent a reply that could not be read`;
+  return changes ? new Unconfirmed(what) : new Error(`${what}. It may be down for maintenance; try again shortly.`);
 }
 
 /** The JSON in a reply that reports success. */
