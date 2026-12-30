@@ -6,9 +6,14 @@
 // PubMed, and Open Library. No key is needed for any of them, and nothing
 // about the user is sent: only the identifier.
 import { reached, replyText } from "./failures.js";
+import { headerSeconds } from "./rate-limit.js";
 
 const USER_AGENT = "zotero-mcp-app/1.3";
 const TIMEOUT_MS = 15000;
+/** How often a request a service was too busy for (429) is sent again */
+const MAX_RETRIES = 2;
+/** The longest wait before sending it again, whatever the service asks for */
+const MAX_PAUSE_S = 5;
 
 export type IdentifierKind = "doi" | "isbn" | "pmid";
 export interface Identifier { kind: IdentifierKind; value: string; }
@@ -225,8 +230,14 @@ export const titleKey = (title: string): string => title.toLowerCase().replace(/
 /** The status and text of a reply. A failure is explained, with the site named: there are several. */
 async function ask(url: string, headers: Record<string, string> = {}): Promise<{ status: number; text: string }> {
   const sent = { service: new URL(url).hostname, changes: false, limitMs: TIMEOUT_MS };
-  const res = await reached(fetch(url, { headers: { ...headers, "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) }), sent);
-  return { status: res.status, text: await replyText(res, sent) };
+  for (let attempt = 0; ; attempt++) {
+    const res = await reached(fetch(url, { headers: { ...headers, "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) }), sent);
+    const text = await replyText(res, sent);
+    if (res.status !== 429) return { status: res.status, text };
+    if (attempt >= MAX_RETRIES) throw new Error(`${sent.service} is refusing requests because it has had too many. Try again in a minute.`);
+    const pause = Math.min(headerSeconds(res.headers.get("Retry-After"), Date.now()) ?? 2 ** attempt, MAX_PAUSE_S);
+    await new Promise<void>((resolve) => setTimeout(resolve, pause * 1000));
+  }
 }
 
 async function getJson(url: string, accept = "application/json"): Promise<{ status: number; body: unknown }> {
@@ -295,9 +306,15 @@ async function lookupIsbn(isbn: string): Promise<FoundItem | null> {
   return book?.title ? openLibraryToItem(book, isbn) : null;
 }
 
+const LOOKUP: Record<IdentifierKind, (value: string) => Promise<FoundItem | null>> = { doi: lookupDoi, pmid: lookupPmid, isbn: lookupIsbn };
+
+// Each service is asked about one work at a time. Crossref, which answers for most DOIs, refuses a
+// second request while it is answering the first, and NCBI allows three a second.
+const lastAsked = new Map<IdentifierKind, Promise<unknown>>();
+
 /** The details of the work an identifier names, or null when the service that holds them has none. */
 export async function lookup(id: Identifier): Promise<FoundItem | null> {
-  if (id.kind === "doi") return lookupDoi(id.value);
-  if (id.kind === "pmid") return lookupPmid(id.value);
-  return lookupIsbn(id.value);
+  const mine = (lastAsked.get(id.kind) ?? Promise.resolve()).then(() => LOOKUP[id.kind](id.value));
+  lastAsked.set(id.kind, mine.catch(() => undefined));
+  return mine;
 }
