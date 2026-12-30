@@ -1,6 +1,6 @@
 {
   "name": "zotero-mcp-app",
-  "version": "1.22.2",
+  "version": "1.22.3",
   "description": "MCP App for browsing, searching, and adding items to a Zotero library via the Zotero Web API",
   "license": "MIT",
   "repository": {
