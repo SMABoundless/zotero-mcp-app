@@ -87,7 +87,7 @@ test("every tool has a title whose first word says whether it reads or writes", 
   try {
     // The tools a host offers the model; the view's own switch is not one of them
     const tools = (await client.listTools()).tools.filter(t => (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility?.includes("model") !== false);
-    assert.equal(tools.length, 32);
+    assert.equal(tools.length, 33);
     const titles = tools.map(t => t.title ?? "");
     assert.equal(new Set(titles).size, tools.length, "no two tools share a title");
     for (const tool of tools) {

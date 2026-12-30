@@ -22,6 +22,7 @@ An MCP App that exposes your Zotero library to Claude via the [Zotero Web API](h
 - `zotero_cite` — formatted citations and a bibliography in any citation style (APA, Chicago, MLA, Vancouver, …), for chosen items or a whole collection; Zotero does the formatting
 - `zotero_export` — chosen items or a whole collection as RIS, BibTeX, BibLaTeX, CSL JSON or CSV; Zotero does the converting
 - `zotero_add_by_identifier` — add an item from its DOI, ISBN or PubMed ID; the details are looked up (DOI system and Crossref, PubMed, Open Library) and the item is not added twice
+- `zotero_add_items` — add up to 50 works in one call, each from an identifier or typed in; works already in the library, or repeated in the list, are left out, and the answer has a line for each saying what became of it. Works are looked up one at a time from each service, as Crossref requires, so a list of 50 DOIs may need a second call for the last few
 - `zotero_create_item` — add any item type (journalArticle, book, thesis, …)
 - `zotero_add_note` — attach a note to an existing item; HTML, or plain text, which is turned into paragraphs
 - `zotero_edit_note` — add to the end of a note, or replace it; a replace needs the version the note was read at, so an edit made since is never overwritten
@@ -167,6 +168,7 @@ Zotero's Web API has no undo, so the app keeps its own. Every tool that changes 
 | Tags added or removed | Takes off what was added, puts back what was removed; a tag Zotero made from the source's keywords stays that kind |
 | Items added to or taken out of collections (`zotero_move_items`) | Puts each item back where it was |
 | An item or note added (`zotero_create_item`, `zotero_add_by_identifier`, `zotero_add_note`) | Moves it to Zotero's trash, where it can be restored. Nothing is ever deleted for good |
+| Several items added in one call (`zotero_add_items`) | Moves all the items that call added to Zotero's trash |
 | A collection created (`zotero_add_collection`) | Moves the collection to Zotero's trash; any items put in it since stay in the library |
 | A collection renamed or moved (`zotero_update_collection`) | Puts its earlier name and place back. If the collection it was in is gone, it is left where it is |
 | Items or collections moved to the trash (`zotero_trash`) | Restores exactly the ones that change moved, and nothing that was in the trash before |
@@ -181,7 +183,7 @@ Zotero's Web API has no undo, so the app keeps its own. Every tool that changes 
 - `preview: true` reports what would be reversed without changing anything.
 - Changes made in the view are recorded too, because the view uses the same tools.
 - If the connection fails partway through a change to many items, what was already changed is recorded and can be undone, and the answer says what was not reached.
-- If Zotero's answer to a change never arrives, the change is recorded as "not confirmed by Zotero". Undoing it is safe either way: each item is looked at first, and one that was never changed is left alone. The exception is something newly added (an item, a note or a collection): its key comes with the answer, so without the answer it cannot be recorded. Look for it in the library, and remove it there if it is not wanted.
+- If Zotero's answer to a change never arrives, the change is recorded as "not confirmed by Zotero". Undoing it is safe either way: each item is looked at first, and one that was never changed is left alone. The exception is something newly added (an item, a note or a collection): its key comes with the answer, so without the answer it cannot be recorded. Look for it in the library, and remove it there if it is not wanted. For `zotero_add_items`, calling again with the same list finds what was saved and adds only the rest.
 - An undo that stops partway is finished by asking for it again.
 
 **What undo covers.** The record is a file on the computer the server runs on: `changes.jsonl` in the app's folder, beside `.env`. So undo covers changes made through this app on this computer. It does not cover changes made in Zotero itself, or by a copy of the app running somewhere else (a hosted server keeps its own record, which is lost when the host replaces its disk). If the file is lost, the changes stay but can no longer be undone here.
@@ -254,6 +256,8 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 > Claude calls `zotero_add_by_identifier`, which looks up the details and saves the item unless it is already there.
 > "Add this article to Zotero: [paste citation]."
 > Claude calls `zotero_create_item` with the parsed fields.
+> "Add everything on this reading list to my 'Thesis' collection: [paste list]."
+> Claude calls `zotero_add_items`, which adds what is new in one go and says what became of each work.
 
 **Read your own notes and highlights**
 > "What did I highlight in the Kucsko paper, and what did I write about it?"

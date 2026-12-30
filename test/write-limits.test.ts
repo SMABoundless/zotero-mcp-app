@@ -36,6 +36,8 @@ const ADDING: [string, Record<string, unknown>][] = [
   ["zotero_create_item", { itemType: "book", title: "A book" }],
   ["zotero_add_by_identifier", { identifier: "10.1000/example" }],
   ["zotero_add_by_identifier", { identifier: "10.1000/example", preview: true }],
+  ["zotero_add_items", { items: [{ identifier: "10.1000/example" }, { itemType: "book", title: "A book" }] }],
+  ["zotero_add_items", { items: [{ identifier: "10.1000/example" }], preview: true }],
   ["zotero_add_note", { parentItemKey: "ITEM0001", note: "A note" }],
   ["zotero_edit_note", { itemKey: "NOTE0001", note: "More" }],
   ["zotero_add_tags", { itemKey: "ITEM0001", tags: ["new"] }],
@@ -174,7 +176,7 @@ test("the view's switch turns changing on for one library, and it is off again o
     const allow = tools.find(t => t.name === "zotero_allow");
     assert.deepEqual((allow?._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility, ["app"], "the switch is marked for the view only, so a host does not offer it to the model");
     assert.equal(tools.filter(t => (t._meta as { ui?: { visibility?: string[] } } | undefined)?.ui?.visibility?.includes("app") && t.name !== "zotero_allow").length, 0);
-    assert.equal(tools.length, 33, "32 tools for the model, and the switch for the view");
+    assert.equal(tools.length, 34, "33 tools for the model, and the switch for the view");
 
     const empty = await h.call("zotero_allow", {});
     assert.deepEqual([empty.isError, empty.message], [true, "Nothing was switched: say what to switch, additions or changes."]);
@@ -350,13 +352,13 @@ test("a server that other computers can reach is read only unless its settings s
       await assert.rejects(addTags(undefined, "ITEM0001", ["new"]), /This server can be reached from other computers, so it is read only and changes nothing in Zotero, unless ZOTERO_READ_ONLY=0 is set\./);
     });
     await withServer([], { ZOTERO_READ_ONLY: "0" }, async (h) => {
-      assert.equal((await h.client.listTools()).tools.length, 33);
+      assert.equal((await h.client.listTools()).tools.length, 34);
     });
   } finally {
     setOpenToOtherComputers(false);
   }
   await withServer([], {}, async (h) => {
-    assert.equal((await h.client.listTools()).tools.length, 33, "on this computer only, nothing changes unless the switch is set");
+    assert.equal((await h.client.listTools()).tools.length, 34, "on this computer only, nothing changes unless the switch is set");
   });
 });
 

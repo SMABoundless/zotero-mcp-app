@@ -2144,6 +2144,17 @@ async function findExisting(lib: LibrarySpec, found: FoundItem): Promise<SimpleI
 
 const KIND_NAME: Record<Identifier["kind"], string> = { doi: "DOI", isbn: "ISBN", pmid: "PubMed ID" };
 
+const notAnIdentifier = (text: string): string =>
+  `“${text.trim().slice(0, 80)}” is not a DOI, an ISBN or a PubMed ID. Examples: 10.1038/nature12373, 9780262033848, PMID 23903748.`;
+
+const noRecordOf = (id: Identifier): string => {
+  const where = id.kind === "doi" ? "the DOI system" : id.kind === "pmid" ? "PubMed" : "Open Library";
+  return `No record for ${KIND_NAME[id.kind]} ${id.value} was found in ${where}. Check it for a typing mistake, or add the item by hand.`;
+};
+
+/** Tag names as Zotero stores them, each once */
+const asTags = (names: string[]): { tag: string }[] => [...new Set(names.map(t => t.trim()).filter(Boolean))].map(tag => ({ tag }));
+
 export interface AddByIdentifierResult extends Recorded {
   ok: boolean;
   /** preview: found, not saved. created: saved. duplicate: already there, not saved. not_found and invalid: nothing to save. */
@@ -2164,18 +2175,13 @@ export async function addByIdentifier(
   input: { identifier: string; collections?: string[]; tags?: string[]; preview?: boolean; allowDuplicate?: boolean },
 ): Promise<AddByIdentifierResult> {
   const id = identify(input.identifier);
-  if (!id) {
-    return { ok: false, status: "invalid", message: `“${input.identifier.trim().slice(0, 80)}” is not a DOI, an ISBN or a PubMed ID. Examples: 10.1038/nature12373, 9780262033848, PMID 23903748.` };
-  }
+  if (!id) return { ok: false, status: "invalid", message: notAnIdentifier(input.identifier) };
   // Checked before the work is looked up, so that nothing is asked of anyone for a change that cannot be made
   const lib = libraryToChange(libInput, "add");
   const found = await lookup(id);
-  if (!found) {
-    const where = id.kind === "doi" ? "the DOI system" : id.kind === "pmid" ? "PubMed" : "Open Library";
-    return { ok: false, status: "not_found", identifier: id, message: `No record for ${KIND_NAME[id.kind]} ${id.value} was found in ${where}. Check it for a typing mistake, or add the item by hand.` };
-  }
+  if (!found) return { ok: false, status: "not_found", identifier: id, message: noRecordOf(id) };
   const { item, left_out } = await asZoteroItem(found);
-  if (input.tags?.length) item.tags = [...new Set(input.tags.map(t => t.trim()).filter(Boolean))].map(tag => ({ tag }));
+  if (input.tags?.length) item.tags = asTags(input.tags);
   if (input.collections?.length) item.collections = input.collections;
   const shown = simplifyItem({ key: "", version: 0, data: item as ZoteroItemRaw["data"] });
   const existing = await findExisting(lib, found);
@@ -2193,6 +2199,236 @@ export async function addByIdentifier(
   const created = simplifyItem(result.successful[firstKey]);
   const recorded = await recordChange(lib, "zotero_add_by_identifier", `Added ${named(created.title)} from ${found.source}`, [{ kind: "created", itemKey: created.key, title: created.title }]);
   return { ok: true, status: "created", ...base, item: created, existing, ...recorded, message: `Added “${created.title}” from ${found.source} (item ${created.key}).` };
+}
+
+// ── Adding several items at once ─────────────────────────────────────────────
+
+/** The most items one call adds: what Zotero accepts in one write, so that a call is saved by a single request */
+export const MAX_ITEMS_PER_ADD = MAX_PER_WRITE;
+/** How many entries are looked up and checked at the same time */
+const LOOKUPS_AT_ONCE = 4;
+/** No more entries are looked up after this long, so that what is ready is saved before a host gives up waiting */
+const ADD_BUDGET_MS = 40_000;
+
+/** The fields of an item typed in by hand, as zotero_create_item takes them */
+interface TypedFields {
+  creators?: { creatorType: string; firstName?: string; lastName?: string; name?: string }[];
+  tags?: string[];
+  collections?: string[];
+  extraFields?: Record<string, unknown>;
+  /** The other fields, by their Zotero names */
+  [field: string]: unknown;
+}
+export interface TypedItem extends TypedFields { itemType: string }
+
+/** A typed-in item in the form Zotero takes. */
+function typedToZotero({ itemType, creators, tags, collections, extraFields, ...fields }: TypedItem): Record<string, unknown> {
+  return {
+    itemType,
+    ...fields,
+    ...(creators?.length ? { creators } : {}),
+    ...(tags?.length ? { tags: tags.map(t => ({ tag: t })) } : {}),
+    ...(collections?.length ? { collections } : {}),
+    ...(extraFields ?? {}),
+  };
+}
+
+/** A typed-in item as a found record, so that both kinds are compared with the library by the same rules (isSameWork). */
+function typedAsFound(item: Record<string, unknown>): FoundItem {
+  const fields = Object.fromEntries(Object.entries(item).filter((e): e is [string, string] => typeof e[1] === "string" && e[1].trim() !== ""));
+  const doi = fields.DOI ? identify(fields.DOI) : null;
+  if (doi?.kind === "doi") fields.DOI = doi.value;
+  const isbn = fields.ISBN ? identify(fields.ISBN) : null;
+  // The field may hold several, separated by commas
+  if (fields.ISBN) fields.ISBN = isbn?.kind === "isbn" ? isbn.value : fields.ISBN.split(/[,;]/)[0];
+  return { itemType: String(item.itemType), fields, creators: [], source: "" };
+}
+
+/** One work to add: an identifier to look up, or an item typed in by hand */
+export interface AddEntry extends TypedFields {
+  identifier?: string;
+  itemType?: string;
+  allowDuplicate?: boolean;
+}
+
+export interface AddedLine {
+  /** The entry's place in the list that was given, from 1 */
+  entry: number;
+  /**
+   * created: saved. preview: would be saved. duplicate: already in the library, or earlier in the list.
+   * invalid and not_found: nothing to save. refused: turned down by Zotero. failed: it could not be looked up
+   * or checked. unconfirmed: sent, but Zotero's answer never came. not_reached: time ran out before it.
+   */
+  status: "created" | "preview" | "duplicate" | "invalid" | "not_found" | "refused" | "failed" | "unconfirmed" | "not_reached";
+  key?: string;
+  title?: string;
+  creators?: string[];
+  year?: string;
+  publicationTitle?: string;
+  doi?: string;
+  /** Where the details came from */
+  source?: string;
+  /** Items already in the library that are the same work */
+  existing?: string[];
+  /** Details found that this type of item has no field for */
+  left_out?: string[];
+  /** Fields given beside an identifier, which were not used */
+  ignored?: string[];
+  message?: string;
+}
+
+export interface AddItemsResult extends Recorded {
+  /** True when every entry was added (or would be) or is already in the library */
+  ok: boolean;
+  message: string;
+  preview?: boolean;
+  /** How many were saved */
+  added: number;
+  /** One line for each entry, in the order given */
+  results: AddedLine[];
+}
+
+/** An entry that is ready to be saved */
+interface ReadyEntry { line: AddedLine; item: Record<string, unknown>; found: FoundItem; allowDuplicate: boolean }
+
+/** Two entries of one list are the same work by the rules used for the library, except that two different DOIs are two works. */
+function isSameEntry(a: ReadyEntry, b: ReadyEntry): boolean {
+  const [one, other] = [a.found.fields.DOI?.toLowerCase(), b.found.fields.DOI?.toLowerCase()];
+  if (one && other) return one === other;
+  return isSameWork({ key: "", version: 0, data: a.item as ZoteroItemRaw["data"] }, b.found);
+}
+
+/** What a line shows of an item: enough to recognise it, without the abstract */
+function lineOf(item: SimpleItem): Partial<AddedLine> {
+  return {
+    title: item.title,
+    ...(item.creators.length > 0 ? { creators: item.creators } : {}),
+    ...(item.year ? { year: item.year } : {}),
+    ...(item.publicationTitle ? { publicationTitle: item.publicationTitle } : {}),
+    ...(item.doi ? { doi: item.doi } : {}),
+  };
+}
+
+/** Works out what one entry would save, and whether the library has it. Returns only the line when there is nothing to save. */
+async function readyEntry(lib: LibrarySpec, given: AddEntry, entry: number, shared: { collections: string[]; tags: string[] }): Promise<ReadyEntry | AddedLine> {
+  const { identifier, allowDuplicate = false, itemType, ...typed } = given;
+  const tags = asTags([...shared.tags, ...(given.tags ?? [])]);
+  const collections = [...new Set([...shared.collections, ...(given.collections ?? [])])];
+  let found: FoundItem;
+  let item: Record<string, unknown>;
+  let about: Partial<AddedLine> = {};
+  if (identifier?.trim()) {
+    const id = identify(identifier);
+    if (!id) return { entry, status: "invalid", message: notAnIdentifier(identifier) };
+    const record = await lookup(id);
+    if (!record) return { entry, status: "not_found", message: noRecordOf(id) };
+    found = record;
+    const fitted = await asZoteroItem(record);
+    item = fitted.item;
+    const { tags: _tags, collections: _collections, ...others } = typed;
+    const ignored = [...(itemType ? ["itemType"] : []), ...Object.keys(others).filter(k => others[k] !== undefined)];
+    about = { source: record.source, ...(fitted.left_out.length > 0 ? { left_out: fitted.left_out } : {}), ...(ignored.length > 0 ? { ignored } : {}) };
+  } else if (itemType?.trim()) {
+    item = typedToZotero({ ...typed, itemType: itemType.trim() });
+    found = typedAsFound(item);
+  } else {
+    return { entry, status: "invalid", message: "Give an identifier (a DOI, an ISBN or a PubMed ID), or an itemType with the item's fields." };
+  }
+  if (tags.length > 0) item.tags = tags;
+  if (collections.length > 0) item.collections = collections;
+  const line: AddedLine = { entry, status: "preview", ...lineOf(simplifyItem({ key: "", version: 0, data: item as ZoteroItemRaw["data"] })), ...about };
+  if (!allowDuplicate) {
+    const existing = await findExisting(lib, found);
+    if (existing.length > 0) return { ...line, status: "duplicate", existing: existing.map(e => e.key), message: "Already in the library, so it was not added again." };
+  }
+  return { line, item, found, allowDuplicate };
+}
+
+const isReady = (r: ReadyEntry | AddedLine): r is ReadyEntry => "line" in r;
+
+/** The answer in words: how many were added, how many were there already, and what became of the rest. */
+function addedInWords(results: AddedLine[], preview: boolean): string {
+  const of = (...statuses: AddedLine["status"][]): number => results.filter(r => statuses.includes(r.status)).length;
+  const isAre = (n: number): string => (n === 1 ? "is" : "are");
+  const [good, there, bad, unsure, left] = [of("created", "preview"), of("duplicate"), of("invalid", "not_found", "refused", "failed"), of("unconfirmed"), of("not_reached")];
+  return [
+    preview ? `${good} of ${count(results.length, "entry", "entries")} would be added. Nothing has been saved yet.` : `Added ${good} of ${count(results.length, "entry", "entries")}.`,
+    there > 0 ? `${there} ${isAre(there)} already in the library or repeated in the list. Set allowDuplicate on an entry to add it anyway.` : "",
+    bad > 0 ? `${bad} could not be added: each one's message says why.` : "",
+    unsure > 0 ? `${unsure} may or may not have been saved.` : "",
+    left > 0 ? `${left} ${left === 1 ? "was" : "were"} not reached in the time a call has: call again with ${left === 1 ? "it" : "those"}.` : "",
+  ].filter(Boolean).join(" ");
+}
+
+/**
+ * Adds several works at once. Each is looked up or taken as typed, and
+ * compared with the library and with the entries before it; those that are new
+ * are saved in one request and recorded as one change. An entry that cannot be
+ * added does not stop the others.
+ */
+export async function addItems(
+  libInput: LibraryInput | undefined,
+  input: { items: AddEntry[]; collections?: string[]; tags?: string[]; preview?: boolean },
+  budgetMs = ADD_BUDGET_MS,
+): Promise<AddItemsResult> {
+  const lib = libraryToChange(libInput, "add");
+  const preview = input.preview ?? false;
+  const shared = { collections: input.collections ?? [], tags: input.tags ?? [] };
+  const until = Date.now() + budgetMs;
+
+  const checked: (ReadyEntry | AddedLine)[] = [];
+  let next = 0;
+  const work = async (): Promise<void> => {
+    while (next < input.items.length) {
+      const index = next++;
+      const entry = index + 1;
+      if (Date.now() >= until) { checked[index] = { entry, status: "not_reached" }; continue; }
+      try {
+        checked[index] = await readyEntry(lib, input.items[index], entry, shared);
+      } catch (e) {
+        checked[index] = { entry, status: "failed", message: errMsg(e) };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: LOOKUPS_AT_ONCE }, work));
+
+  const toSave: ReadyEntry[] = [];
+  const results = checked.map((one): AddedLine => {
+    if (!isReady(one)) return one;
+    const same = one.allowDuplicate ? undefined : toSave.find(earlier => isSameEntry(earlier, one));
+    if (same) return { ...one.line, status: "duplicate", message: `The same work as entry ${same.line.entry}, so it was not added twice.` };
+    toSave.push(one);
+    return one.line;
+  });
+  const answer = (more: Recorded = {}, message = addedInWords(results, preview)): AddItemsResult => ({
+    ok: results.every(r => r.status === "created" || r.status === "preview" || r.status === "duplicate"),
+    message, ...(preview ? { preview } : {}), added: results.filter(r => r.status === "created").length, results, ...more,
+  });
+  if (preview || toSave.length === 0) return answer();
+
+  let saved: Awaited<ReturnType<typeof createItems>>;
+  try {
+    saved = await createItems(libInput, toSave.map(r => r.item));
+  } catch (e) {
+    if (!(e instanceof Unconfirmed)) throw e;
+    for (const { line } of toSave) line.status = "unconfirmed";
+    return answer({}, `${e.what}. ${addedInWords(results, false)} They could not be recorded, so zotero_undo cannot reverse them. ` +
+      "Call again with the same list: a work that was saved is found in the library and not added twice, unless its entry sets allowDuplicate or has no title.");
+  }
+  const steps: Step[] = [];
+  toSave.forEach(({ line }, index) => {
+    const raw = saved.successful[index];
+    if (!raw) {
+      Object.assign(line, { status: "refused", message: saved.failed[index]?.message ?? "Zotero did not accept the item." });
+      return;
+    }
+    const item = simplifyItem(raw);
+    Object.assign(line, { status: "created", key: item.key }, lineOf(item));
+    steps.push({ kind: "created", itemKey: item.key, title: item.title });
+  });
+  if (steps.length === 0) return answer();
+  const summary = steps.length === 1 ? `Added ${named(steps[0].title ?? "")}` : `Added ${steps.length} items`;
+  return answer(await recordChange(lib, "zotero_add_items", summary, steps));
 }
 
 // ── Citations and bibliographies ─────────────────────────────────────────────
@@ -2914,6 +3150,29 @@ export async function addTags(libInput: LibraryInput | undefined, itemKey: strin
 const LibrarySchema = z.union([z.literal("user"), z.string()]).optional()
   .describe('"user" for the personal library, or a group\'s ID. Default: the default library (zotero_status lists them)');
 
+/** The fields of an item typed in by hand, beside its itemType */
+const TYPED_FIELDS = {
+  title:          z.string().optional(),
+  creators:       z.array(z.object({
+                     creatorType: z.string().default("author"),
+                     firstName:   z.string().optional(),
+                     lastName:    z.string().optional(),
+                     name:        z.string().optional().describe("Single-field name (for orgs) — use instead of firstName/lastName"),
+                   })).optional(),
+  date:           z.string().optional().describe("Publication date (any Zotero-parseable format, e.g. '2024-03-15' or '2024')"),
+  DOI:            z.string().optional(),
+  ISBN:           z.string().optional(),
+  url:            z.string().optional(),
+  abstractNote:   z.string().optional(),
+  publicationTitle: z.string().optional().describe("Journal name for articles; 'bookTitle' for book sections"),
+  bookTitle:      z.string().optional(),
+  publisher:      z.string().optional(),
+  place:          z.string().optional(),
+  tags:           z.array(z.string()).optional(),
+  collections:    z.array(z.string()).optional().describe("Collection keys to file this item under"),
+  extraFields:    z.record(z.string(), z.unknown()).optional().describe("Any other item fields the Zotero type supports (e.g. pages, volume, issue)"),
+};
+
 // ── Registering a tool ────────────────────────────────────────────────────────
 
 // Tools that only read. Of the others, most only add; the ones in CHANGING_TOOLS alter what is
@@ -2926,7 +3185,7 @@ const READ_ONLY_TOOLS = new Set([
 ]);
 
 /** The tools that only ever add: what one of them did can be done again where adding is switched on (undoChange) */
-const ADDING_TOOLS = new Set(["zotero_create_item", "zotero_add_by_identifier", "zotero_add_note", "zotero_add_tags", "zotero_add_collection", "zotero_restore_from_trash"]);
+const ADDING_TOOLS = new Set(["zotero_create_item", "zotero_add_by_identifier", "zotero_add_items", "zotero_add_note", "zotero_add_tags", "zotero_add_collection", "zotero_restore_from_trash"]);
 
 const CHANGING_TOOLS = new Set(["zotero_update_item", "zotero_move_items", "zotero_remove_tags", "zotero_undo", "zotero_update_collection", "zotero_trash", "zotero_edit_note", "zotero_rename_tags", "zotero_delete_tags"]);
 
@@ -3024,6 +3283,7 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
         "  zotero_cite              — formatted citations and a bibliography in any style (APA, Chicago, MLA, ...)",
         "  zotero_export            — the items as RIS, BibTeX, BibLaTeX, CSL JSON or CSV",
         "  zotero_add_by_identifier — add an item from its DOI, ISBN or PubMed ID, details filled in",
+        "  zotero_add_items         — add several items in one call, by identifier or by hand",
         "  zotero_create_item       — add a new item by hand (journalArticle, book, webpage, ...)",
         "  zotero_add_note          — attach a note to an item",
         "  zotero_edit_note         — add to the end of a note, or replace it",
@@ -3298,39 +3558,13 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
     "Add a new item to the Zotero library. Provide itemType plus the fields dictionary — use zotero_get_template first if unsure which fields or creator types the item type takes.",
     {
       itemType:       z.string().describe("Zotero item type, e.g. 'journalArticle', 'book', 'webpage', 'thesis', 'report', 'bookSection'"),
-      title:          z.string().optional(),
-      creators:       z.array(z.object({
-                         creatorType: z.string().default("author"),
-                         firstName:   z.string().optional(),
-                         lastName:    z.string().optional(),
-                         name:        z.string().optional().describe("Single-field name (for orgs) — use instead of firstName/lastName"),
-                       })).optional(),
-      date:           z.string().optional().describe("Publication date (any Zotero-parseable format, e.g. '2024-03-15' or '2024')"),
-      DOI:            z.string().optional(),
-      ISBN:           z.string().optional(),
-      url:            z.string().optional(),
-      abstractNote:   z.string().optional(),
-      publicationTitle: z.string().optional().describe("Journal name for articles; 'bookTitle' for book sections"),
-      bookTitle:      z.string().optional(),
-      publisher:      z.string().optional(),
-      place:          z.string().optional(),
-      tags:           z.array(z.string()).optional(),
-      collections:    z.array(z.string()).optional().describe("Collection keys to file this item under"),
-      extraFields:    z.record(z.string(), z.unknown()).optional().describe("Any other item fields the Zotero type supports (e.g. pages, volume, issue)"),
+      ...TYPED_FIELDS,
       library:        LibrarySchema,
     },
     async (args) => {
       try {
-        const { itemType, creators, tags, collections, extraFields, library, ...fields } = args;
-        const item: Record<string, unknown> = {
-          itemType,
-          ...fields,
-          ...(creators?.length ? { creators } : {}),
-          ...(tags?.length    ? { tags: tags.map(t => ({ tag: t })) } : {}),
-          ...(collections?.length ? { collections } : {}),
-          ...(extraFields ?? {}),
-        };
-        const result = await createItems(library, [item]);
+        const { library, ...typed } = args;
+        const result = await createItems(library, [typedToZotero(typed)]);
         const firstKey = Object.keys(result.successful)[0];
         if (firstKey) {
           const created = result.successful[firstKey];
@@ -3365,7 +3599,7 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
     "Details come from the DOI system (Crossref, DataCite), PubMed and Open Library. " +
     "Prefer this to zotero_create_item whenever the work has one of these identifiers. " +
     "It will not add a work that is already in the library unless allowDuplicate is true; the reply then names the existing item. " +
-    "Set preview to true to see the record without saving it.",
+    "Set preview to true to see the record without saving it. For several works, use zotero_add_items.",
     {
       identifier:     z.string().min(1).describe("A DOI (10.1038/nature12373, or a doi.org link), an ISBN (10 or 13 digits, hyphens allowed), or a PubMed ID (23903748, 'PMID: 23903748', or a PubMed link)"),
       collections:    z.array(z.string()).optional().describe("Collection keys to file the item under"),
@@ -3379,6 +3613,42 @@ export function createServer(options: { open?: Opener; scanWaitMs?: number; tagB
         const result = await addByIdentifier(library, { identifier, collections, tags, preview, allowDuplicate });
         // "Already there" is an answer, not a failure; a bad or unknown identifier is one
         const failed = result.status === "invalid" || result.status === "not_found";
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], isError: failed };
+      } catch (e) {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
+      }
+    },
+  );
+
+  // ── add_items ────────────────────────────────────────────────────────────────
+  addTool(
+    server,
+    "zotero_add_items",
+    "Add several items to Zotero",
+    `Add up to ${MAX_ITEMS_PER_ADD} works to the Zotero library in one call, such as a reading list. ` +
+    "Each entry has either an identifier (DOI, ISBN or PubMed ID), whose details are looked up as zotero_add_by_identifier does, " +
+    "or an itemType and fields, as zotero_create_item takes them. Prefer the identifier when there is one. " +
+    "A work already in the library, or repeated in the list, is not added unless its entry sets allowDuplicate. " +
+    "An entry that cannot be added does not stop the others: the reply has a line for each, saying what became of it. " +
+    "A long list may run out of time; the reply then names the entries not reached, to send again. " +
+    "The whole call is one change, which zotero_undo reverses. Set preview to true to see what would be added without saving it.",
+    {
+      items:       z.array(z.object({
+                     identifier:     z.string().optional().describe("A DOI, an ISBN or a PubMed ID. With one, only the entry's tags, collections and allowDuplicate are used beside it"),
+                     itemType:       z.string().optional().describe("For a work without an identifier: its Zotero item type, e.g. 'journalArticle', 'book', 'webpage'"),
+                     ...TYPED_FIELDS,
+                     allowDuplicate: z.boolean().optional().describe("Add this one even if the library has it"),
+                   })).min(1).max(MAX_ITEMS_PER_ADD),
+      collections: z.array(z.string()).optional().describe("Collection keys to file every item under"),
+      tags:        z.array(z.string()).optional().describe("Tags for every item"),
+      preview:     z.boolean().optional().default(false).describe("Look the works up and report what would be added, without saving"),
+      library:     LibrarySchema,
+    },
+    async ({ items, collections, tags, preview, library }) => {
+      try {
+        const result = await addItems(library, { items, collections, tags, preview });
+        // Some added and some not is an answer; nothing added because every entry failed is a failure
+        const failed = !result.ok && !result.results.some(r => r.status === "created" || r.status === "preview");
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], isError: failed };
       } catch (e) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: errMsg(e) }) }], isError: true };
