@@ -2,7 +2,7 @@
 // then through the real server, to check what a tool says when Zotero is busy.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createPacer, headerSeconds, inBatches, MAX_CONCURRENT, MAX_PER_WRITE, ZoteroBusy } from "../rate-limit.js";
+import { createPacer, headerSeconds, inBatches, MAX_CONCURRENT, MAX_PER_WRITE, REQUEST_TIMEOUT_MS, ZoteroBusy } from "../rate-limit.js";
 import { startHarness, jsonOf, on, type Route } from "./helpers/harness.js";
 
 interface Reply { status?: number; headers?: Record<string, string> }
@@ -72,6 +72,26 @@ test("a Backoff header, even on a reply that succeeded, holds back the next requ
   await pacer.fetch("u");
   assert.deepEqual(slept, [3000]);
   assert.equal(sentAt[1] - sentAt[0], 3000);
+});
+
+test("each try gets its own time limit, which starts when it is sent and not while Zotero has asked for a wait", async (t) => {
+  const events: string[] = [];
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => { events.push(`limit ${ms}`); return real(ms); });
+  const signals: unknown[] = [];
+  const pacer = createPacer({
+    now: () => 0,
+    sleep: async () => { events.push("wait"); pacer.reset(); },
+    fetch: async (_url, init) => {
+      events.push("send");
+      signals.push(init?.signal);
+      return new Response(null, signals.length === 1 ? { status: 429, headers: { "Retry-After": "5" } } : { status: 200 });
+    },
+  });
+  await pacer.fetch("https://api.zotero.org/x", { method: "POST" });
+  assert.deepEqual(events, [`limit ${REQUEST_TIMEOUT_MS}`, "send", "wait", `limit ${REQUEST_TIMEOUT_MS}`, "send"]);
+  assert.ok(signals.every(s => s instanceof AbortSignal));
+  assert.notEqual(signals[0], signals[1]);
 });
 
 test("a refused request is sent again after the time Zotero gives, or after longer and longer waits when it gives none", async () => {

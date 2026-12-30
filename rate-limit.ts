@@ -23,6 +23,8 @@ export const MAX_PER_WRITE = 50;
 export const MAX_RETRIES = 3;
 /** The longest one request waits, in all, before it gives up */
 export const MAX_WAIT_MS = 20_000;
+/** How long Zotero has to answer one request, the whole reply included. Its slowest answers take a few seconds. */
+export const REQUEST_TIMEOUT_MS = 30_000;
 /** After a 429, requests go one at a time for this long */
 export const SLOW_FOR_MS = 60_000;
 
@@ -121,7 +123,8 @@ export function createPacer(options: PacerOptions = {}): Pacer {
     try {
       for (let attempt = 0; ; attempt++) {
         await holdOff(waited, attempt > 0);
-        const res = await send(url, init);
+        // Each try has its own time limit, which starts here: time spent waiting for a turn, or because Zotero asked, does not count
+        const res = await send(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
         const backoff = headerSeconds(res.headers.get("Backoff"), now());
         if (backoff) resumeAt = Math.max(resumeAt, now() + backoff * 1000);
 

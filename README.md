@@ -313,6 +313,7 @@ Nothing here deletes an item. An edit is refused if the item was changed somewhe
 - An item goes to the trash with its notes and files, which are not marked themselves and come back with it. A note or file moved to the trash on its own stays there when its item is restored, until it is named too. A collection goes with every collection inside it, as in Zotero, and comes back with them; the items it held stay in the library throughout. Annotations are not moved to the trash.
 - Write operations use `If-Unmodified-Since-Version` headers to avoid stomping concurrent edits.
 - The app keeps to the pace Zotero asks of its clients: at most four requests at a time, and at most 50 items in one write. When Zotero asks it to wait (a `Backoff` header, or a `429` or `503` reply with `Retry-After`), it waits and sends the request again, up to three times and 20 seconds in all. If Zotero asks for longer than that, the tool stops and says how long to wait, and nothing more is sent until that time is up.
+- Zotero has 30 seconds to answer each request. After that the tool stops and says so. If the request was a change, the message adds that the change may or may not have been made, because Zotero may have carried it out without the answer arriving: check the library before trying again.
 - Attachments are excluded from search results by default; pass `includeAttachments: true` (via the tool) or `itemType: "attachment"` if you need them.
 
 - Group libraries are listed by their names, looked up from Zotero when the server first needs them.
