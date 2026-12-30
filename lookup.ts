@@ -5,6 +5,7 @@
 // services that hold them: the DOI system (Crossref, DataCite and others),
 // PubMed, and Open Library. No key is needed for any of them, and nothing
 // about the user is sent: only the identifier.
+import { reached, replyText } from "./failures.js";
 
 const USER_AGENT = "zotero-mcp-app/1.3";
 const TIMEOUT_MS = 15000;
@@ -221,17 +222,28 @@ export const titleKey = (title: string): string => title.toLowerCase().replace(/
 
 // ── Asking the services ──────────────────────────────────────────────────────
 
+/** The status and text of a reply. A failure is explained, with the site named: there are several. */
+async function ask(url: string, headers: Record<string, string> = {}): Promise<{ status: number; text: string }> {
+  const sent = { service: new URL(url).hostname, changes: false };
+  try {
+    const res = await reached(fetch(url, { headers: { ...headers, "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) }), sent);
+    return { status: res.status, text: await replyText(res, sent) };
+  } catch (e) {
+    if (e instanceof Error && e.name === "TimeoutError") throw new Error(`${sent.service} did not answer within ${TIMEOUT_MS / 1000} seconds. Try again shortly.`, { cause: e });
+    throw e;
+  }
+}
+
 async function getJson(url: string, accept = "application/json"): Promise<{ status: number; body: unknown }> {
-  const res = await fetch(url, { headers: { Accept: accept, "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-  const text = await res.text();
+  const { status, text } = await ask(url, { Accept: accept });
   let body: unknown = null;
   try { body = text.trim() ? JSON.parse(text) : null; } catch { /* not JSON: treated as nothing found */ }
-  return { status: res.status, body };
+  return { status, body };
 }
 
 async function getText(url: string): Promise<string> {
-  const res = await fetch(url, { headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-  return res.ok ? res.text() : "";
+  const { status, text } = await ask(url);
+  return status >= 200 && status < 300 ? text : "";
 }
 
 async function lookupDoi(doi: string): Promise<FoundItem | null> {
