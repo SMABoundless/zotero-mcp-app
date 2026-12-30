@@ -7,9 +7,9 @@ import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { reached, replyJson, replyText, toZotero, unreadable } from "./failures.js";
+import { reached, replyJson, replyText, toZotero, Unconfirmed, unreadable } from "./failures.js";
 import { fitToTemplate, identify, lookup, titleKey, type FoundItem, type Identifier } from "./lookup.js";
-import { appendChange, changeLogPath, checkWritable, describeSteps, lastUndoable, newChangeId, onCollection, planUndo, readChanges, statuses, type Change, type ChangeStatus, type Step, type TagRef } from "./changes.js";
+import { appendChange, changeLogPath, checkWritable, describeSteps, lastUndoable, newChangeId, onCollection, planUndo, readChanges, statuses, unfinishedUndo, type Change, type ChangeStatus, type Step, type TagRef } from "./changes.js";
 import { bibEntries, COMMON_STYLES, htmlToText, MAX_COLLECTION_ITEMS, MAX_KEYS, styleId, type BibEntry } from "./cite.js";
 import { planCollections, planEdit, type EditCreator, type FieldChange, type Rejected } from "./edit.js";
 import { countRecords, EXPORT_FORMATS, EXPORT_PAGE, exportFilename, exportFormat, joinPages, MAX_EXPORT_ITEMS, MAX_EXPORT_KEYS } from "./export.js";
@@ -368,7 +368,10 @@ async function zoteroFetch(
   }), sent);
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`Zotero API ${res.status} ${res.statusText}: ${text.slice(0, 300)}`);
+    const status = `Zotero API ${res.status} ${res.statusText}`.trim();
+    // A server that broke down over a change may have made it first. 503 is left out: it means the request was turned away.
+    if (sent.changes && res.status >= 500 && res.status !== 503) throw new Unconfirmed(status);
+    throw new Error(`${status}: ${text.slice(0, 300)}`);
   }
   // A successful change is answered with no content at all, whatever its headers say
   const text = res.status === 204 ? "" : await replyText(res, sent);
@@ -651,12 +654,12 @@ function freshChangeId(): string {
   return id;
 }
 
-async function recordChange(lib: LibrarySpec, tool: string, summary: string, steps: Step[], undo?: { undoes: string; partial: boolean }): Promise<Recorded> {
+async function recordChange(lib: LibrarySpec, tool: string, summary: string, steps: Step[], undo?: { undoes: string; partial: boolean; interrupted: boolean }): Promise<Recorded> {
   const file = changeLogFile();
   if (!file) return {};
   const change: Change = {
     id: freshChangeId(), at: new Date().toISOString(), tool, library: { type: lib.type, id: lib.id }, summary, steps,
-    ...(undo ? { undoes: undo.undoes, ...(undo.partial ? { partial: true } : {}) } : {}),
+    ...(undo ? { undoes: undo.undoes, ...(undo.partial ? { partial: true } : {}), ...(undo.interrupted ? { interrupted: true } : {}) } : {}),
   };
   try {
     await appendChange(file, change);
@@ -664,6 +667,81 @@ async function recordChange(lib: LibrarySpec, tool: string, summary: string, ste
   } catch (e) {
     return { not_recorded: `This change was made, but it could not be written to the change log (${errMsg(e)}), so zotero_undo cannot reverse it.` };
   }
+}
+
+/**
+ * The error to throw when a change failed. One that may have been made all the
+ * same is recorded first, so that it can be undone: undo compares each item
+ * with the record, and does nothing where the change was never made.
+ */
+async function recordUnconfirmed(e: unknown, lib: LibrarySpec, tool: string, summary: string, steps: Step[]): Promise<unknown> {
+  if (!(e instanceof Unconfirmed)) return e;
+  const { changeId, not_recorded } = await recordChange(lib, tool, `${summary} (not confirmed by Zotero)`, steps);
+  if (changeId) return new Error(`${e.message} If it was made, zotero_undo reverses it (changeId ${changeId}).`, { cause: e });
+  return not_recorded ? new Error(`${e.message} It could not be written to the change log, so zotero_undo cannot reverse it.`, { cause: e }) : e;
+}
+
+// ── Changing many things at once ──────────────────────────────────────────────
+
+/** One item or collection to change: its key, the version it was read at, and what it is to have */
+interface LibraryWrite { what: "item" | "collection"; body: Record<string, unknown> & { key: string; version: number } }
+
+interface Written<W> {
+  done: W[];
+  /** Turned down by Zotero, one by one */
+  refused: { write: W; code?: number; message?: string }[];
+  /** Sent, but the answer never came: these may or may not have been changed */
+  unconfirmed: W[];
+  /** Never sent, because a request before them failed or time ran out */
+  notSent: W[];
+  /** What stopped the work partway */
+  error?: unknown;
+}
+
+/**
+ * Changes items and collections, 50 a request, the items first. When a request
+ * fails the rest are not sent, and what is already done is returned with the
+ * error, so that the caller can record it: thrown away, it could not be
+ * undone. Throws only when nothing can have been changed. `goOn` is asked
+ * before every request but the first.
+ */
+async function writeAll<W extends LibraryWrite>(lib: LibrarySpec, writes: W[], goOn: () => boolean = () => true): Promise<Written<W>> {
+  const out: Written<W> = { done: [], refused: [], unconfirmed: [], notSent: [] };
+  let begun = false;
+  for (const what of ["item", "collection"] as const) {
+    for (const chunk of inBatches(writes.filter(w => w.what === what))) {
+      if (out.error !== undefined || (begun && !goOn())) { out.notSent.push(...chunk); continue; }
+      begun = true;
+      try {
+        const { body } = await zoteroFetch(lib, what === "item" ? "/items" : "/collections", { method: "POST", body: chunk.map(w => w.body) });
+        const refused = (body as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
+        chunk.forEach((write, index) => (refused[index] ? out.refused.push({ ...refused[index], write }) : out.done.push(write)));
+      } catch (e) {
+        out.error = e;
+        (e instanceof Unconfirmed ? out.unconfirmed : out.notSent).push(...chunk);
+      }
+    }
+  }
+  if (out.error !== undefined && out.done.length === 0 && out.unconfirmed.length === 0) throw out.error;
+  return out;
+}
+
+const count = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
+
+/** "50 items", "2 collections", or "1 item and 2 collections" */
+const countWrites = (writes: LibraryWrite[]): string => (["item", "collection"] as const)
+  .map(what => ({ what, n: writes.filter(w => w.what === what).length })).filter(c => c.n > 0).map(c => count(c.n, c.what)).join(" and ");
+
+/** For the summary of a change that stopped partway: what it may have changed besides. */
+const perhapsAlso = (unconfirmed: LibraryWrite[]): string => (unconfirmed.length > 0 ? ` (and perhaps ${countWrites(unconfirmed)} more, not confirmed by Zotero)` : "");
+
+/** How work that stopped partway is told: why, what is not known, and what was not reached. Empty when it was not stopped by an error. */
+function stoppedPartway({ error, unconfirmed, notSent }: Written<LibraryWrite>): string {
+  if (error === undefined) return "";
+  const why = (error instanceof Unconfirmed ? error.what : errMsg(error)).replace(/\.$/, "");
+  return [`This stopped partway: ${why}.`,
+    unconfirmed.length > 0 ? `${countWrites(unconfirmed)} may or may not have been changed: ${unconfirmed.map(w => w.body.key).join(", ")}.` : "",
+    notSent.length > 0 ? `${countWrites(notSent)} not reached.` : ""].filter(Boolean).join(" ");
 }
 
 /** A title inside a sentence */
@@ -805,8 +883,7 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
 
   const unchanged: string[] = [];
   const not_undone: UndoResult["not_undone"] = [];
-  type Write = Record<string, unknown> & { key: string; version: number };
-  const writes: Array<{ id: string; what: "item" | "collection"; body: Write }> = [];
+  const writes: Array<LibraryWrite & { id: string }> = [];
   const doneFor = new Map<string, Step[]>();
   for (const { id, key, collection } of targets) {
     const what = collection ? "collection" : "item";
@@ -829,7 +906,10 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
     writes.push({ id, what, body: collection ? { key, version: raw.version, ...collectionBody(raw.data as ZoteroCollection["data"]), ...patch } : { key, version: raw.version, ...patch } });
     doneFor.set(id, done);
   }
+  // An earlier undo of this change may have stopped partway. What it put back belongs to this undo now, so that undoing this one puts back all of it.
+  const before = unfinishedUndo(changes, target.id, status)?.steps ?? [];
   const planned = (): Step[] => targets.flatMap(t => doneFor.get(t.id) ?? []);
+  const withEarlier = (): Step[] => targets.flatMap(t => doneFor.get(t.id) ?? before.filter(s => s.itemKey === t.key && onCollection(s) === t.collection));
   const notUndoneText = (): string => not_undone.map(n => `${n.itemKey} ${n.what}: ${n.reason}`).join("; ");
 
   if (input.preview) {
@@ -841,43 +921,47 @@ export async function undoChange(input: { changeId?: string; preview?: boolean }
     };
   }
 
+  let stopped = "";
+  let unsure: Step[] = [];
   if (writes.length > 0) {
     await requireChangeLog();
-    for (const what of ["item", "collection"] as const) {
-      for (const chunk of inBatches(writes.filter(w => w.what === what))) {
-        // Each carries the version it was just read at, so an edit made at the same moment is refused, not overwritten
-        const { body: answer } = await zoteroFetch(lib, what === "item" ? "/items" : "/collections", { method: "POST", body: chunk.map(w => w.body) });
-        const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
-        for (const [index, why] of Object.entries(refused)) {
-          const write = chunk[Number(index)];
-          if (!write) continue;
-          doneFor.delete(write.id);
-          not_undone.push({ itemKey: write.body.key, what, reason: why.code === 412 ? "it was changed somewhere else at the same moment; try the undo again" : why.message ?? "Zotero refused the change" });
-        }
-      }
+    // Each carries the version it was just read at, so an edit made at the same moment is refused, not overwritten
+    const written = await writeAll(lib, writes);
+    for (const { write, code, message } of written.refused) {
+      doneFor.delete(write.id);
+      not_undone.push({ itemKey: write.body.key, what: write.what, reason: code === 412 ? "it was changed somewhere else at the same moment; try the undo again" : message ?? "Zotero refused the change" });
     }
+    // What may have been put back is recorded with what was: undoing this undo looks at each item before it changes it
+    for (const write of written.notSent) doneFor.delete(write.id);
+    stopped = stoppedPartway(written);
+    unsure = written.unconfirmed.flatMap(w => doneFor.get(w.id) ?? []);
   }
 
-  const steps = planned();
-  const partial = not_undone.length > 0;
+  const steps = withEarlier();
+  /** What Zotero confirmed, which is all that may be said to be put back */
+  const sure = steps.filter(s => !unsure.includes(s));
+  const interrupted = stopped !== "";
+  const partial = not_undone.length > 0 || interrupted;
   if (steps.length === 0 && partial) {
     return { ok: false, undid, ...none, unchanged, not_undone,
       message: `Nothing was undone. ${notUndoneText()}. To undo an earlier change instead, give its changeId (see zotero_list_changes).` };
   }
   // With nothing left to reverse the change is still marked undone, so the next undo moves on to the one before it
-  const recorded = await recordChange(lib, "zotero_undo", undoSummary(target.summary), steps, { undoes: target.id, partial });
-  const trashed = steps.filter(s => s.kind === "trashed" && !onCollection(s)).length;
-  const trashedCollections = steps.filter(s => s.kind === "trashed" && onCollection(s)).length;
+  const recorded = await recordChange(lib, "zotero_undo", undoSummary(target.summary), steps, { undoes: target.id, partial, interrupted });
+  const trashed = sure.filter(s => s.kind === "trashed" && !onCollection(s)).length;
+  const trashedCollections = sure.filter(s => s.kind === "trashed" && onCollection(s)).length;
   const said = [
     steps.length === 0 ? `Nothing needed changing: everything “${target.summary}” did is already as it was before. It is now marked as undone.`
       // "Undid: …" for a change, "Redid: …" when it was an undo that was reversed
+      : sure.length === 0 ? `It is not known whether “${target.summary}” was undone.`
       : partial ? `Partly undone: “${target.summary}”.` : `${undoSummary(target.summary)}.`,
     trashed > 0 ? `${trashed === 1 ? "The item is" : `${trashed} items are`} now in Zotero's trash, and can be restored from there.` : "",
     trashedCollections > 0 ? `${trashedCollections === 1 ? "The collection is" : `${trashedCollections} collections are`} now in Zotero's trash, and can be restored from there; the items that were in ${trashedCollections === 1 ? "it" : "them"} stay in the library.` : "",
-    partial ? `Not undone: ${notUndoneText()}.` : "",
+    not_undone.length > 0 ? `Not undone: ${notUndoneText()}.` : "",
+    interrupted ? `${stopped} To finish, run the undo again with changeId ${target.id}: what is already back is left as it is.` : "",
     recorded.changeId ? `To put the change back, undo this undo (changeId ${recorded.changeId}).` : "",
   ];
-  return { ok: !partial, undid, reversed: describeSteps(steps, 50), unchanged, not_undone, ...recorded, message: said.filter(Boolean).join(" ") };
+  return { ok: !partial, undid, reversed: describeSteps(sure, 50), unchanged, not_undone, ...recorded, message: said.filter(Boolean).join(" ") };
 }
 
 // ── Public API helpers (callable from main.ts + UI) ───────────────────────────
@@ -1111,8 +1195,6 @@ export interface TrashResult extends Recorded {
   failed: { key: string; message: string }[];
 }
 
-const count = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
-
 /**
  * Moves items and collections to Zotero's trash, or restores them from it.
  * Nothing is deleted. A collection goes, and comes back, with all its
@@ -1193,26 +1275,36 @@ export async function setTrashed(libInput: LibraryInput | undefined, input: { it
   }
 
   await requireChangeLog();
-  const refusedBy = (answer: unknown): Record<string, { code?: number; message?: string }> => (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
-  const why = (r: { code?: number; message?: string }): string => (r.code === 412 ? "it was changed somewhere else at the same moment; try again" : r.message ?? "Zotero refused the change");
-  const items: TrashResult["items"] = [];
-  for (const chunk of inBatches(itemWrites)) {
-    const refused = refusedBy((await zoteroFetch(lib, "/items", { method: "POST", body: chunk })).body);
-    chunk.forEach((w, index) => (refused[index] ? failed.push({ key: w.key, message: why(refused[index]) }) : items.push({ key: w.key, title: titles.get(w.key) ?? "" })));
-  }
-  const collections: TrashResult["collections"] = [];
-  for (const chunk of inBatches(collectionWrites)) {
-    const refused = refusedBy((await zoteroFetch(lib, "/collections", { method: "POST", body: chunk })).body);
-    chunk.forEach((w, index) => (refused[index] ? failed.push({ key: w.key, message: why(refused[index]) }) : collections.push({ key: w.key, name: names.get(w.key) ?? "" })));
-  }
+  const written = await writeAll(lib, [...itemWrites.map(body => ({ what: "item" as const, body })), ...collectionWrites.map(body => ({ what: "collection" as const, body }))]);
+  failed.push(...written.refused.map(r => ({ key: r.write.body.key, message: r.code === 412 ? "it was changed somewhere else at the same moment; try again" : r.message ?? "Zotero refused the change" })));
+  const itemsAmong = (writes: LibraryWrite[]): TrashResult["items"] => writes.filter(w => w.what === "item").map(w => ({ key: w.body.key, title: titles.get(w.body.key) ?? "" }));
+  const collectionsAmong = (writes: LibraryWrite[]): TrashResult["collections"] => writes.filter(w => w.what === "collection").map(w => ({ key: w.body.key, name: names.get(w.body.key) ?? "" }));
+  const items = itemsAmong(written.done);
+  const collections = collectionsAmong(written.done);
+
+  // Recorded before anything else is asked of Zotero, so that a request that fails later cannot lose it
+  const kind = toTrash ? "trashed" as const : "restored" as const;
+  const stepsFor = (writes: LibraryWrite[]): Step[] => [...itemsAmong(writes).map(i => ({ kind, itemKey: i.key, title: i.title })), ...collectionsAmong(writes).map(c => ({ kind, object: "collection" as const, itemKey: c.key, title: c.name }))];
+  const steps = stepsFor(written.done);
+  const extra = collections.filter(c => !namedKeys.has(c.key)).length;
+  const what = [items.length > 0 ? (items.length === 1 ? named(items[0].title) : count(items.length, "item")) : "",
+    collections.length > 0 ? `${collections.length - extra === 1 && collections.length === 1 ? `the collection ${named(collections[0].name)}` : count(collections.length - extra, "collection")}${extra > 0 ? ` with ${count(extra, "subcollection")}` : ""}` : ""].filter(Boolean).join(" and ");
+  const did = (these: string): string => (toTrash ? `Moved ${these} to the trash` : `Restored ${these} from the trash`);
+  if (written.error !== undefined && steps.length === 0) throw await recordUnconfirmed(written.error, lib, tool, did(countWrites(written.unconfirmed)), stepsFor(written.unconfirmed));
+  let recorded: Recorded = {};
+  if (steps.length > 0) recorded = await recordChange(lib, tool, `${did(what)}${perhapsAlso(written.unconfirmed)}`, stepsFor([...written.done, ...written.unconfirmed]));
 
   // Something restored stays out of sight while what it sits in is still in the trash
   if (!toTrash) {
     const above = [...new Set(items.map(i => parents.get(i.key)).filter((k): k is string => !!k))];
     if (above.length > 0) {
-      const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: above.join(","), includeTrashed: 1, limit: 50 } });
-      const hidden = (body as ZoteroItemRaw[]).filter(p => p.data.deleted).map(p => p.key);
-      if (hidden.length > 0) notes.push(`What was restored stays out of sight until the item it belongs to is restored too: ${hidden.join(", ")}.`);
+      try {
+        const { body } = await zoteroFetch(lib, "/items", { query: { itemKey: above.join(","), includeTrashed: 1, limit: 50 } });
+        const hidden = (body as ZoteroItemRaw[]).filter(p => p.data.deleted).map(p => p.key);
+        if (hidden.length > 0) notes.push(`What was restored stays out of sight until the item it belongs to is restored too: ${hidden.join(", ")}.`);
+      } catch {
+        notes.push(`What was restored belongs to ${above.join(", ")}, which could not be looked up: if that is in the trash, restore it too.`);
+      }
     }
     const restored = new Set(collections.map(c => c.key));
     const stillUnder = new Set<string>();
@@ -1226,14 +1318,6 @@ export async function setTrashed(libInput: LibraryInput | undefined, input: { it
     if (stillUnder.size > 0) notes.push(`A collection stays out of sight while the collection it is inside is in the trash; restore that one too: ${[...stillUnder].join(", ")}.`);
   }
 
-  const kind = toTrash ? "trashed" as const : "restored" as const;
-  const steps: Step[] = [...items.map(i => ({ kind, itemKey: i.key, title: i.title })), ...collections.map(c => ({ kind, object: "collection" as const, itemKey: c.key, title: c.name }))];
-  const extra = collections.filter(c => !namedKeys.has(c.key)).length;
-  const what = [items.length > 0 ? (items.length === 1 ? named(items[0].title) : count(items.length, "item")) : "",
-    collections.length > 0 ? `${collections.length - extra === 1 && collections.length === 1 ? `the collection ${named(collections[0].name)}` : count(collections.length - extra, "collection")}${extra > 0 ? ` with ${count(extra, "subcollection")}` : ""}` : ""].filter(Boolean).join(" and ");
-  let recorded: Recorded = {};
-  if (steps.length > 0) recorded = await recordChange(lib, tool, toTrash ? `Moved ${what} to the trash` : `Restored ${what} from the trash`, steps);
-
   const said: string[] = [];
   if (steps.length > 0) {
     said.push(toTrash
@@ -1244,10 +1328,11 @@ export async function setTrashed(libInput: LibraryInput | undefined, input: { it
   } else said.push("Nothing was changed.");
   if (unchanged.length > 0) said.push(`Already ${toTrash ? "in the trash" : "out of the trash"}: ${unchanged.join(", ")}.`);
   if (failed.length > 0) said.push(`Not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}.`);
+  if (written.error !== undefined) said.push(`${stoppedPartway(written)} Call again for the rest: what is already done is left as it is.`);
   if (not_found.length > 0) said.push(`Not in the library: ${not_found.join(", ")}.`);
   said.push(...notes);
   if (recorded.not_recorded) said.push(recorded.not_recorded);
-  return { ok: failed.length === 0 && not_found.length < asked, items, collections, unchanged, not_found, failed, ...recorded, message: said.join(" ") };
+  return { ok: failed.length === 0 && written.error === undefined && not_found.length < asked, items, collections, unchanged, not_found, failed, ...recorded, message: said.join(" ") };
 }
 
 // ── Changing collections ──────────────────────────────────────────────────────
@@ -1351,17 +1436,24 @@ export async function updateCollection(libInput: LibraryInput | undefined, input
 
   await requireChangeLog();
   const body = [{ key, version: collection.version, ...collectionBody(collection.data), name, parentCollection: parent || false }];
-  const { saved, refused } = collectionAnswer((await zoteroFetch(lib, "/collections", { method: "POST", body })).body);
-  if (!saved) {
-    return { ok: false, ...shown, message: refused?.code === 412 ? "This collection was changed somewhere else since it was read, so nothing was saved. Try again."
-      : `Zotero did not change the collection: ${refused?.message ?? "it gave no reason"}.` };
-  }
   const moved = changed.some(c => c.field === "parentCollection");
   const renamed = changed.some(c => c.field === "name");
   const did = [renamed ? `Renamed the collection ${named(was.name)} to ${named(name)}` : "", moved ? `${renamed ? "and moved it" : `Moved the collection ${named(was.name)}`} ${parent ? `inside ${parent}` : "to the top level"}` : ""].filter(Boolean).join(" ");
   // Zotero stores the top level as false; the record keeps the values as stored, so that undo can compare them
   const stored = (c: (typeof changed)[number]) => ({ field: c.field, from: c.field === "parentCollection" ? c.from ?? false : c.from, to: c.field === "parentCollection" ? c.to ?? false : c.to });
-  const recorded = await recordChange(lib, "zotero_update_collection", did, [{ kind: "fields", object: "collection", itemKey: key, title: was.name, changes: changed.map(stored) }]);
+  const steps: Step[] = [{ kind: "fields", object: "collection", itemKey: key, title: was.name, changes: changed.map(stored) }];
+  let answer: unknown;
+  try {
+    answer = (await zoteroFetch(lib, "/collections", { method: "POST", body })).body;
+  } catch (e) {
+    throw await recordUnconfirmed(e, lib, "zotero_update_collection", did, steps);
+  }
+  const { saved, refused } = collectionAnswer(answer);
+  if (!saved) {
+    return { ok: false, ...shown, message: refused?.code === 412 ? "This collection was changed somewhere else since it was read, so nothing was saved. Try again."
+      : `Zotero did not change the collection: ${refused?.message ?? "it gave no reason"}.` };
+  }
+  const recorded = await recordChange(lib, "zotero_update_collection", did, steps);
   return { ok: true, key, name, parentCollection: parent, changed, link: shown.link, ...recorded, message: `${did}. Its items and subcollections stay in it.${recorded.not_recorded ? ` ${recorded.not_recorded}` : ""}` };
 }
 
@@ -2267,6 +2359,24 @@ export interface UpdateResult extends Recorded {
 }
 
 /**
+ * An item that was just changed, as Zotero holds it now. The change is made
+ * whether or not it can be read again, so a failure here is not an error, which
+ * would lose the change's record: the item is then given as it was sent.
+ */
+async function readBack(lib: LibrarySpec, raw: ZoteroItemRaw, patch: Record<string, unknown>, saved: Response): Promise<{ after: ZoteroItemRaw; unread: boolean }> {
+  try {
+    const after = (await zoteroFetch(lib, `/items/${raw.key}`)).body as ZoteroItemRaw;
+    if (!after.data) throw unreadable(toZotero());
+    return { after, unread: false };
+  } catch {
+    // Zotero gives the new version with its answer to the change. Without it the old one stands, which a later change is refused for, not harmed by.
+    const version = Number(saved.headers.get("Last-Modified-Version")) || raw.version;
+    return { after: { ...raw, version, data: { ...raw.data, dateModified: undefined, ...patch } }, unread: true };
+  }
+}
+const UNREAD = "The change was saved, but reading it back failed, so this answer shows what was sent.";
+
+/**
  * Changes fields of one item. Only the fields that differ are sent, and only
  * if the item is still as it was read (`version`, when the caller read it
  * earlier), so a change made elsewhere is never overwritten.
@@ -2290,24 +2400,27 @@ export async function updateItem(
       message: plan.rejected.length > 0 ? `Nothing was changed. ${plan.rejected.map(r => `${r.field}: ${r.reason}`).join("; ")}.` : "Nothing to change: the item already has these values.",
     };
   }
-  await requireChangeLog();
-  try {
-    await zoteroFetch(lib, `/items/${itemKey}`, { method: "PATCH", body: plan.patch, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } });
-  } catch (e) {
-    if (changedElsewhere(e)) return { ok: false, ...base, changed: [], message: CHANGED_ELSEWHERE };
-    throw e;
-  }
-  const after = (await zoteroFetch(lib, `/items/${itemKey}`)).body as ZoteroItemRaw;
   const names = plan.changed.map(c => c.field).join(", ");
   // The values are recorded as Zotero holds them, before and after, so undo can tell whether a field was edited again
   const stored = (data: ZoteroItemRaw["data"], field: string): unknown => data[field] ?? (field === "creators" ? [] : "");
   const title = simplifyItem(raw).title;
-  const recorded = await recordChange(lib, "zotero_update_item", `Changed ${names} of ${named(title)}`, [{
-    kind: "fields", itemKey, title, changes: plan.changed.map(c => ({ field: c.field, from: stored(raw.data, c.field), to: stored(after.data, c.field) })),
-  }]);
+  const did = `Changed ${names} of ${named(title)}`;
+  const stepsTo = (data: ZoteroItemRaw["data"]): Step[] => [{
+    kind: "fields", itemKey, title, changes: plan.changed.map(c => ({ field: c.field, from: stored(raw.data, c.field), to: stored(data, c.field) })),
+  }];
+  await requireChangeLog();
+  let saved: Response;
+  try {
+    saved = (await zoteroFetch(lib, `/items/${itemKey}`, { method: "PATCH", body: plan.patch, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } })).res;
+  } catch (e) {
+    if (changedElsewhere(e)) return { ok: false, ...base, changed: [], message: CHANGED_ELSEWHERE };
+    throw await recordUnconfirmed(e, lib, "zotero_update_item", did, stepsTo({ ...raw.data, ...plan.patch }));
+  }
+  const { after, unread } = await readBack(lib, raw, plan.patch, saved);
+  const recorded = await recordChange(lib, "zotero_update_item", did, stepsTo(after.data));
   return {
     ok: true, ...base, item: simplifyItem(after), ...recorded,
-    message: `Changed ${names}.${plan.rejected.length > 0 ? ` Not changed: ${plan.rejected.map(r => `${r.field} (${r.reason})`).join("; ")}.` : ""}`,
+    message: `Changed ${names}.${plan.rejected.length > 0 ? ` Not changed: ${plan.rejected.map(r => `${r.field} (${r.reason})`).join("; ")}.` : ""}${unread ? ` ${UNREAD}` : ""}`,
   };
 }
 
@@ -2378,22 +2491,25 @@ export async function editNote(
   const shown = { ...(raw.data.parentItem ? { parentItem: raw.data.parentItem } : {}), link: selectLink(lib, key) };
   if (next === old) return { ok: true, key, ...shown, title, version: raw.version, message: "Nothing to change: the note already has this text." };
 
+  const did = `${mode === "append" ? "Added to" : "Replaced the text of"} the note ${named(title)}`;
+  const stepsTo = (text: string): Step[] => [{ kind: "fields", itemKey: key, title, changes: [{ field: "note", from: old, to: text }] }];
   await requireChangeLog();
+  let answer: Response;
   try {
-    await zoteroFetch(lib, `/items/${key}`, { method: "PATCH", body: { note: next }, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } });
+    answer = (await zoteroFetch(lib, `/items/${key}`, { method: "PATCH", body: { note: next }, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) } })).res;
   } catch (e) {
     if (changedElsewhere(e)) return refuse(`The note ${named(title)} was changed somewhere else at the same moment, so nothing was saved. Read it again with zotero_get_notes and repeat the change.`);
-    throw e;
+    throw await recordUnconfirmed(e, lib, "zotero_edit_note", did, stepsTo(next));
   }
   // The text is recorded as Zotero holds it, before and after, so undo can tell whether the note was edited again
-  const after = (await zoteroFetch(lib, `/items/${key}`)).body as ZoteroItemRaw;
+  const { after, unread } = await readBack(lib, raw, { note: next }, answer);
   const saved = String(after.data.note ?? "");
-  const recorded = await recordChange(lib, "zotero_edit_note", `${mode === "append" ? "Added to" : "Replaced the text of"} the note ${named(title)}`,
-    [{ kind: "fields", itemKey: key, title, changes: [{ field: "note", from: old, to: saved }] }]);
+  const recorded = await recordChange(lib, "zotero_edit_note", did, stepsTo(saved));
 
   const said = [mode === "append" ? `Added to the end of the note ${named(title)}.` : `Replaced the text of the note ${named(title)}.${recorded.changeId ? " zotero_undo puts the earlier text back." : ""}`];
   const gone = [had.citations > has.citations ? count(had.citations - has.citations, "citation") : "", had.highlights > has.highlights ? count(had.highlights - has.highlights, "highlight") : ""].filter(Boolean);
   if (gone.length > 0) said.push(`The earlier text had ${gone.join(" and ")} leading back to ${gone.length === 1 && /^1 /.test(gone[0]) ? "its source" : "their sources"} that the new text does not have.`);
+  if (unread) said.push(UNREAD);
   if (recorded.not_recorded) said.push(recorded.not_recorded);
   return {
     ok: true, key, ...shown, title: noteSnippet(saved), version: after.version,
@@ -2445,14 +2561,14 @@ export async function moveItems(
   const moved: MoveResult["moved"] = [];
   const unchanged: string[] = [];
   const failed: MoveResult["failed"] = [];
-  const writes: { key: string; version: number; collections: string[] }[] = [];
+  const writes: LibraryWrite[] = [];
   for (const key of keys) {
     const raw = found.get(key);
     if (!raw) continue;
     if (raw.data.parentItem) { failed.push({ key, message: "This is a note or attachment of another item; move the item it belongs to." }); continue; }
     const plan = planCollections(raw.data.collections ?? [], addTo, removeFrom);
     if (plan.added.length === 0 && plan.removed.length === 0) { unchanged.push(key); continue; }
-    writes.push({ key, version: raw.version, collections: plan.next });
+    writes.push({ what: "item", body: { key, version: raw.version, collections: plan.next } });
     moved.push({ key, title: simplifyItem(raw).title, added: plan.added, removed: plan.removed });
   }
 
@@ -2460,18 +2576,17 @@ export async function moveItems(
   if (writes.length > 0) {
     await requireChangeLog();
     // Each item carries the version it was read at, so one changed elsewhere is refused, not overwritten
-    const { body: answer } = await zoteroFetch(lib, "/items", { method: "POST", body: writes });
-    const refused = (answer as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
-    for (const [index, why] of Object.entries(refused)) {
-      const key = writes[Number(index)]?.key;
-      if (!key) continue;
-      failed.push({ key, message: why.code === 412 ? CHANGED_ELSEWHERE : why.message ?? "Zotero refused the change." });
-      moved.splice(moved.findIndex(m => m.key === key), 1);
+    const written = await writeAll(lib, writes);
+    for (const { write, code, message } of written.refused) {
+      failed.push({ key: write.body.key, message: code === 412 ? CHANGED_ELSEWHERE : message ?? "Zotero refused the change." });
+      moved.splice(moved.findIndex(m => m.key === write.body.key), 1);
     }
     if (moved.length > 0) {
-      recorded = await recordChange(lib, "zotero_move_items",
-        `Changed the collections of ${moved.length === 1 ? named(moved[0].title) : `${moved.length} items`}`,
-        moved.map(m => ({ kind: "collections" as const, itemKey: m.key, title: m.title, added: m.added, removed: m.removed })));
+      const did = `Changed the collections of ${moved.length === 1 ? named(moved[0].title) : `${moved.length} items`}`;
+      const steps = moved.map(m => ({ kind: "collections" as const, itemKey: m.key, title: m.title, added: m.added, removed: m.removed }));
+      // At most 50 items are moved, which is one request: when it failed, none of them is known to have moved
+      if (written.error !== undefined) throw await recordUnconfirmed(written.error, lib, "zotero_move_items", did, steps);
+      recorded = await recordChange(lib, "zotero_move_items", did, steps);
     }
   }
 
@@ -2492,17 +2607,18 @@ export async function removeTags(libInput: LibraryInput | undefined, itemKey: st
   const kept = existing.filter(t => !unwanted.has(t.tag));
   const removed = existing.filter(t => unwanted.has(t.tag));
   if (removed.length === 0) return { removed: [], allTags: existing.map(t => t.tag) };
+  const title = simplifyItem(raw).title;
+  const did = `Removed the ${removed.length === 1 ? "tag" : "tags"} ${removed.map(t => t.tag).join(", ")} from ${named(title)}`;
+  const steps: Step[] = [{ kind: "tags", itemKey, title, added: [], removed }];
   await requireChangeLog();
   try {
     await zoteroFetch(lib, `/items/${itemKey}`, {
       method: "PATCH", body: { tags: kept }, extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) },
     });
   } catch (e) {
-    throw changedElsewhere(e) ? new Error(CHANGED_ELSEWHERE) : e;
+    throw changedElsewhere(e) ? new Error(CHANGED_ELSEWHERE) : await recordUnconfirmed(e, lib, "zotero_remove_tags", did, steps);
   }
-  const title = simplifyItem(raw).title;
-  const recorded = await recordChange(lib, "zotero_remove_tags", `Removed the ${removed.length === 1 ? "tag" : "tags"} ${removed.map(t => t.tag).join(", ")} from ${named(title)}`,
-    [{ kind: "tags", itemKey, title, added: [], removed }]);
+  const recorded = await recordChange(lib, "zotero_remove_tags", did, steps);
   return { removed: removed.map(t => t.tag), allTags: kept.map(t => t.tag), ...recorded };
 }
 
@@ -2582,28 +2698,29 @@ async function colouredAmong(lib: LibrarySpec, names: Set<string>): Promise<stri
 /** One item whose tags are to change: what goes, what comes, and the whole list it is to have */
 interface TagPlan { raw: ZoteroItemRaw; title: string; removed: TagRef[]; added: TagRef[]; next: TagRef[] }
 
+/** What came of giving many items their new tags */
+interface TagsWritten<P> extends Written<LibraryWrite & { plan: P }> { recorded: Recorded; failed: { key: string; message: string }[] }
+
 /**
  * Gives each item its new tags, 50 items a request, each at the version it was
- * read at, so one changed elsewhere is refused, not overwritten. The first
- * request always goes, so that a call moves forward however long the reading
- * took; after it no new one is started once `budgetMs` has passed since `began`.
+ * read at, so one changed elsewhere is refused, not overwritten, and records
+ * what was done. The first request always goes, so that a call moves forward
+ * however long the reading took; after it no new one is started once `budgetMs`
+ * has passed since `began`. `did` says what was done to a number of items.
  */
-async function writeTagPlans<P extends TagPlan>(lib: LibrarySpec, plans: P[], began: number, budgetMs: number): Promise<{ done: P[]; failed: { key: string; message: string }[]; notReached: number }> {
-  const failed: { key: string; message: string }[] = [];
-  const done: P[] = [];
-  let notReached = 0;
-  for (const chunk of inBatches(plans)) {
-    if (done.length + failed.length > 0 && Date.now() - began > budgetMs) { notReached += chunk.length; continue; }
-    const { body } = await zoteroFetch(lib, "/items", { method: "POST", body: chunk.map(p => ({ key: p.raw.key, version: p.raw.version, tags: p.next })) });
-    const refused = (body as { failed?: Record<string, { code?: number; message?: string }> } | null)?.failed ?? {};
-    chunk.forEach((p, index) => {
-      const why = refused[index];
-      if (why) failed.push({ key: p.raw.key, message: why.code === 412 ? "it was changed somewhere else at the same moment; try again" : why.message ?? "Zotero refused the change" });
-      else done.push(p);
-    });
-  }
-  return { done, failed, notReached };
+async function writeTagPlans<P extends TagPlan>(lib: LibrarySpec, tool: string, did: (items: string) => string, plans: P[], began: number, budgetMs: number): Promise<TagsWritten<P>> {
+  const written = await writeAll(lib, plans.map(plan => ({ what: "item" as const, plan, body: { key: plan.raw.key, version: plan.raw.version, tags: plan.next } })), () => Date.now() - began <= budgetMs);
+  const { done, refused, unconfirmed, error } = written;
+  const steps = [...done, ...unconfirmed].map(({ plan: p }) => ({ kind: "tags" as const, itemKey: p.raw.key, title: p.title, added: p.added, removed: p.removed }));
+  if (error !== undefined && done.length === 0) throw await recordUnconfirmed(error, lib, tool, did(countWrites(unconfirmed)), steps);
+  const recorded = done.length > 0 ? await recordChange(lib, tool, `${did(countWrites(done))}${perhapsAlso(unconfirmed)}`, steps) : {};
+  const failed = refused.map(r => ({ key: r.write.body.key, message: r.code === 412 ? "it was changed somewhere else at the same moment; try again" : r.message ?? "Zotero refused the change" }));
+  return { ...written, recorded, failed };
 }
+
+/** Why a call that changed tags left some items as they were, and that calling again goes on from there. */
+const tagsLeft = (written: Written<LibraryWrite>): string => (written.error !== undefined ? `${stoppedPartway(written)} Call again for the rest.`
+  : written.notSent.length > 0 ? `${countWrites(written.notSent)} not reached in the time one call has: call again for the rest.` : "");
 
 /**
  * Renames tags across a library, or merges several into one. Zotero's Web API
@@ -2662,23 +2779,21 @@ export async function renameTags(
   }
 
   await requireChangeLog();
-  const { done, failed, notReached } = await writeTagPlans(lib, plans, began, budgetMs);
-  let recorded: Recorded = {};
-  if (done.length > 0) {
-    recorded = await recordChange(lib, "zotero_rename_tags", `${verb[0]} ${oldNames} ${verb[2]} ${named(newName)} on ${count(done.length, "item")}`,
-      done.map(p => ({ kind: "tags" as const, itemKey: p.raw.key, title: p.title, added: p.added, removed: p.removed })));
-  }
+  const written = await writeTagPlans(lib, "zotero_rename_tags", items => `${verb[0]} ${oldNames} ${verb[2]} ${named(newName)} on ${items}`, plans, began, budgetMs);
+  const { recorded, failed } = written;
+  const done = written.done.map(w => w.plan);
+  const left = tagsLeft(written);
   const doneHadNew = done.filter(p => p.hadNew).length;
   const said = [done.length > 0
     ? `${verb[0]} ${oldNames} ${verb[2]} ${named(newName)} on ${count(done.length, "item")}.${doneHadNew > 0 ? ` ${doneHadNew === done.length ? (done.length === 1 ? "It" : "All of them") : `${doneHadNew} of them`} already had ${named(newName)}, so there the old tag was only taken off.` : ""}${recorded.changeId ? " zotero_undo puts the old tags back." : ""}`
     : "Nothing was changed."];
   if (failed.length > 0) said.push(`Not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}.`);
-  if (notReached > 0) said.push(`${count(notReached, "item")} not reached in the time one call has: call again for the rest.`);
+  if (left) said.push(left);
   const notes = `${colourNote}${missingNote}${moreNote}`.trim();
   if (notes) said.push(notes);
   if (recorded.not_recorded) said.push(recorded.not_recorded);
   return {
-    ok: failed.length === 0, ...base, changed: done.length, alreadyHadNewName: doneHadNew, examples: done.slice(0, 5).map(p => p.title), failed, more: more || notReached > 0,
+    ok: failed.length === 0 && written.error === undefined, ...base, changed: done.length, alreadyHadNewName: doneHadNew, examples: done.slice(0, 5).map(p => p.title), failed, more: more || left !== "",
     ...recorded, message: said.join(" "),
   };
 }
@@ -2747,23 +2862,20 @@ export async function deleteTags(
   }
 
   await requireChangeLog();
-  const { done, failed, notReached } = await writeTagPlans(lib, plans, began, budgetMs);
-  let recorded: Recorded = {};
-  if (done.length > 0) {
-    recorded = await recordChange(lib, "zotero_delete_tags", `Removed ${theTags} from ${count(done.length, "item")}`,
-      done.map(p => ({ kind: "tags" as const, itemKey: p.raw.key, title: p.title, added: p.added, removed: p.removed })));
-  }
-  const left = more || failed.length > 0 || notReached > 0;
+  const written = await writeTagPlans(lib, "zotero_delete_tags", items => `Removed ${theTags} from ${items}`, plans, began, budgetMs);
+  const { recorded, failed } = written;
+  const done = written.done.map(w => w.plan);
+  const left = tagsLeft(written);
   const said = [done.length > 0
-    ? `Removed ${theTags} from ${count(done.length, "item")}.${left ? "" : ` No item carries ${one ? "it" : "them"} now, so the ${one ? "tag is" : "tags are"} gone from the library.`}${recorded.changeId ? ` zotero_undo puts ${one ? "it" : "them"} back.` : ""}`
+    ? `Removed ${theTags} from ${count(done.length, "item")}.${more || failed.length > 0 || left ? "" : ` No item carries ${one ? "it" : "them"} now, so the ${one ? "tag is" : "tags are"} gone from the library.`}${recorded.changeId ? ` zotero_undo puts ${one ? "it" : "them"} back.` : ""}`
     : "Nothing was changed."];
   if (failed.length > 0) said.push(`Not changed: ${failed.map(f => `${f.key} (${f.message})`).join("; ")}.`);
-  if (notReached > 0) said.push(`${count(notReached, "item")} not reached in the time one call has: call again for the rest.`);
+  if (left) said.push(left);
   const notes = `${colourNote}${missingNote}${moreNote}`.trim();
   if (notes) said.push(notes);
   if (recorded.not_recorded) said.push(recorded.not_recorded);
   return {
-    ok: failed.length === 0, ...base, changed: done.length, examples: done.slice(0, 5).map(p => p.title), failed, more: more || notReached > 0,
+    ok: failed.length === 0 && written.error === undefined, ...base, changed: done.length, examples: done.slice(0, 5).map(p => p.title), failed, more: more || left !== "",
     ...recorded, message: said.join(" "),
   };
 }
@@ -2780,15 +2892,20 @@ export async function addTags(libInput: LibraryInput | undefined, itemKey: strin
   const have = new Set(existing.map(t => t.tag));
   const added: TagRef[] = [...new Set(newTags.map(t => t.trim()).filter(Boolean))].filter(t => !have.has(t)).map(tag => ({ tag }));
   if (!added.length) return { added: [], allTags: existing.map(t => t.tag) };
-  await requireChangeLog();
-  await zoteroFetch(lib, `/items/${itemKey}`, {
-    method: "PATCH",
-    body:   { tags: [...existing, ...added] },
-    extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) },
-  });
   const title = simplifyItem(raw).title;
-  const recorded = await recordChange(lib, "zotero_add_tags", `Added the ${added.length === 1 ? "tag" : "tags"} ${added.map(t => t.tag).join(", ")} to ${named(title)}`,
-    [{ kind: "tags", itemKey, title, added, removed: [] }]);
+  const did = `Added the ${added.length === 1 ? "tag" : "tags"} ${added.map(t => t.tag).join(", ")} to ${named(title)}`;
+  const steps: Step[] = [{ kind: "tags", itemKey, title, added, removed: [] }];
+  await requireChangeLog();
+  try {
+    await zoteroFetch(lib, `/items/${itemKey}`, {
+      method: "PATCH",
+      body:   { tags: [...existing, ...added] },
+      extraHeaders: { "If-Unmodified-Since-Version": String(raw.version) },
+    });
+  } catch (e) {
+    throw await recordUnconfirmed(e, lib, "zotero_add_tags", did, steps);
+  }
+  const recorded = await recordChange(lib, "zotero_add_tags", did, steps);
   return { added: added.map(t => t.tag), allTags: [...existing, ...added].map(t => t.tag), ...recorded };
 }
 
